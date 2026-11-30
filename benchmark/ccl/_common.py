@@ -64,8 +64,12 @@ def assert_filled(t, value, what):
     # instead refuses values that overflow fp8.
     expected = torch.empty(1, dtype=t.dtype, device=t.device)
     expected[:] = float(value)
-    as_int = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[t.element_size()]
-    wrong = (t.reshape(-1).view(as_int) != expected.view(as_int)).sum().item()
+    as_int = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}.get(t.element_size())
+    if as_int is None:
+        raise ValueError(f"{what}: no bit-pattern check for {t.dtype} ({t.element_size()}-byte elements)")
+    # A same-size dtype view reinterprets in place, strided or not, so a column
+    # block of the output is compared without first copying it.
+    wrong = torch.count_nonzero(t.view(as_int) != expected.view(as_int)).item()
     if wrong:
         raise AssertionError(f"{what}: {wrong} of {t.numel()} elements are not {value}")
 
