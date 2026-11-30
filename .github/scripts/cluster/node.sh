@@ -118,7 +118,14 @@ MASTER=$(scontrol show hostnames "${SLURM_JOB_NODELIST:?}" | head -1)
 IFNAME=${IRIS_CLUSTER_IFNAME:-$(ip -o -4 route show default | awk '{print $5; exit}')}
 IONIC=$(readlink -f /usr/lib/x86_64-linux-gnu/libionic.so.1 2>/dev/null || true)
 NAME="iris-ci-$JOB-$NODE"
-gid() { getent group "$1" | cut -d: -f3; }
+# The GPU device nodes belong to these groups; add the ones this node has.
+group_adds=()
+for g in video render; do
+    gid=$(getent group "$g" | cut -d: -f3 || true)
+    if [ -n "$gid" ]; then
+        group_adds+=(--group-add "$gid")
+    fi
+done
 
 ionic_mounts=()
 if [ -n "$IONIC" ]; then
@@ -155,7 +162,7 @@ log "image $IMAGE; command: $*"
 docker run -d --init --name "$NAME" \
     --label "spur_job_id=$JOB" \
     --user "$(id -u):$(id -g)" \
-    --group-add "$(gid video)" --group-add "$(gid render)" \
+    "${group_adds[@]}" \
     --network host --ipc host --shm-size 64G \
     --device /dev/kfd --device /dev/dri --device /dev/infiniband \
     --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit nofile=1048576:1048576 \

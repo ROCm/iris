@@ -49,7 +49,10 @@ export IRIS_CLUSTER_CHECKOUT=$PWD
 
 : "${IRIS_CLUSTER_ACCOUNT:?set IRIS_CLUSTER_ACCOUNT (Slurm account)}"
 : "${IRIS_CLUSTER_QOS:?set IRIS_CLUSTER_QOS (Slurm QoS)}"
-for kv in ${IRIS_CLUSTER_ENV:-}; do
+# Split on whitespace only: values such as interface filters may hold * or ?,
+# which must not expand against files in the checkout.
+read -r -a env_pairs <<< "${IRIS_CLUSTER_ENV:-}"
+for kv in "${env_pairs[@]}"; do
     if [[ ! "$kv" =~ ^(NCCL|RCCL)_[A-Z0-9_]+=[^[:space:]]*$ ]]; then
         echo "[launch] IRIS_CLUSTER_ENV: '$kv' is not an NCCL_*/RCCL_* KEY=VALUE pair" >&2
         exit 1
@@ -80,9 +83,15 @@ cancel() {
 }
 trap cancel TERM INT
 
-# job_state <id>: the job's state from the accounting record, or empty.
+# job_state <id>: the job's state from the accounting record; failing that,
+# from the queue (where a finished job no longer appears); or empty.
 job_state() {
-    sacct -j "$1" -n -o State 2>/dev/null | awk 'NF { print $1; exit }'
+    local state
+    state=$(sacct -j "$1" -n -o State 2>/dev/null | awk 'NF { print $1; exit }')
+    if [ -z "$state" ]; then
+        state=$(squeue -h -j "$1" -o %T 2>/dev/null | awk 'NF { print $1; exit }')
+    fi
+    echo "$state"
 }
 
 # run_job <nodes> <time> <node.sh args...>: submit job.sh, follow its log, and
@@ -107,10 +116,23 @@ run_job() {
     touch "$log"
     tail -n +1 -F "$log" 2>/dev/null &
     tailer=$!
+    local unknown=0
     while :; do
         state=$(job_state "$JOB")
         case "$state" in
-            ""|PENDING|RUNNING|CONFIGURING|COMPLETING|SUSPENDED|REQUEUED) sleep 20 ;;
+            PENDING|RUNNING|CONFIGURING|COMPLETING|SUSPENDED|REQUEUED) unknown=0; sleep 20 ;;
+            "")
+                # Neither accounting nor the queue knows the job: give a
+                # just-submitted job a few minutes to appear, then give up
+                # rather than wait for the workflow's timeout.
+                unknown=$((unknown + 1))
+                if [ "$unknown" -ge 15 ]; then
+                    state="UNKNOWN"
+                    echo "[launch] job $JOB is in neither sacct nor squeue; giving up on it"
+                    break
+                fi
+                sleep 20
+                ;;
             *) break ;;
         esac
     done

@@ -37,7 +37,13 @@ ENV TRITON_PATH=/opt/triton \
     ROCM_PATH=/opt/rocm \
     PYTHONPATH=/opt/triton \
     PATH=/opt/rocm/bin:$PATH \
-    LD_LIBRARY_PATH=/opt/rocm/lib:${LD_LIBRARY_PATH} \
+    LD_LIBRARY_PATH=/opt/rocm/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}} \
     OMPI_MCA_mtl="^ofi" \
     OMPI_MCA_pml="ob1" \
     HSA_NO_SCRATCH_RECLAIM=1
+
+# Not root by default. CI overrides this with the invoking user (node.sh passes
+# --user), which works because %post makes the Python environment writable by
+# all.
+RUN useradd --create-home --uid 10001 --user-group iris
+USER iris
