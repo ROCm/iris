@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 import iris.bench as bench
 from iris.ccl import Config
-from benchmark.ccl._common import DTYPES, M_VALUES, N_VALUES, NUM_RANKS, is_fp8, torch_tensor
+from benchmark.ccl._common import DTYPES, M_VALUES, N_VALUES, NUM_RANKS, assert_filled, is_fp8, torch_tensor
 
 
 @bench.register
@@ -38,6 +38,10 @@ def all_gather(state, ctx):
         t_in = torch_tensor(ctx, (M, N), dtype)
         t_out = torch_tensor(ctx, (world_size * M, N), dtype)
         t_in.fill_(float(ctx.get_rank() + 1))
+        # Row block src of the output is rank src's input.
+        dist.all_gather_into_tensor(t_out, t_in)
+        for src in range(world_size):
+            assert_filled(t_out[src * M : (src + 1) * M], src + 1, f"rccl all_gather block from rank {src}")
         state.exec(
             lambda: dist.all_gather_into_tensor(t_out, t_in),
             preamble_fn=lambda: t_out.zero_(),
@@ -64,6 +68,11 @@ def all_gather(state, ctx):
     inp = ctx.zeros((M, N), dtype=dtype)
     out = ctx.zeros((world_size * M, N), dtype=dtype)
     inp.fill_(float(ctx.get_rank() + 1))
+    # Row block src of the output is rank src's input.
+    out.zero_()
+    ctx.ccl.all_gather(out, inp, config=config)
+    for src in range(world_size):
+        assert_filled(out[src * M : (src + 1) * M], src + 1, f"iris all_gather block from rank {src}")
 
     state.exec(
         lambda: ctx.ccl.all_gather(out, inp, config=config),

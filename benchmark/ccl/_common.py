@@ -50,6 +50,26 @@ def is_fp8(dtype):
     return dtype in FP8_DTYPES
 
 
+def assert_filled(t, value, what):
+    """Raise if any element of ``t`` is not ``value`` as stored in ``t``'s dtype.
+
+    The sweeps fill inputs with small integer patterns and time collectives that
+    only move data, so each output block must be a bit-exact copy of the fill.
+    Comparing bit patterns rather than values keeps this exact where the fill
+    does not survive the dtype: bf16 rounds 7007, and fp8 has no 7007 at all.
+    A kernel that computes a wrong address writes a timing just as plausible as
+    a right one, so the sweep checks each point once before timing it.
+    """
+    # Assigned the way the sweeps fill inputs (slice assignment); torch.full
+    # instead refuses values that overflow fp8.
+    expected = torch.empty(1, dtype=t.dtype, device=t.device)
+    expected[:] = float(value)
+    as_int = {1: torch.uint8, 2: torch.int16, 4: torch.int32}[t.element_size()]
+    wrong = (t.reshape(-1).view(as_int) != expected.view(as_int)).sum().item()
+    if wrong:
+        raise AssertionError(f"{what}: {wrong} of {t.numel()} elements are not {value}")
+
+
 def torch_tensor(ctx, shape, dtype):
     """A plain device tensor for the RCCL baseline.
 

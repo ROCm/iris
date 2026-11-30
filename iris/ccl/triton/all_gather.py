@@ -92,7 +92,7 @@ def persistent_all_gather(
         input_mask = (rm_input[:, None] < M) & (rn[None, :] < N)
 
         # Compute input offset and load local shard data once
-        input_base_m = rm_input[:, None] * stride_in_m
+        input_base_m = rm_input[:, None].to(tl.int64) * stride_in_m
         input_base_n = rn[None, :] * stride_in_n
         input_offset = input_base_m + input_base_n
         input_ptr_source = input_ptr + input_offset
@@ -116,7 +116,7 @@ def persistent_all_gather(
             combined_mask = input_mask & output_mask
 
             # Compute output offset
-            output_base_m = rm_output[:, None] * stride_out_m
+            output_base_m = rm_output[:, None].to(tl.int64) * stride_out_m
             output_base_n = rn[None, :] * stride_out_n
             output_offset = output_base_m + output_base_n
             output_ptr_target = output_ptr + output_offset
@@ -235,7 +235,7 @@ def persistent_all_gather_partitioned(
         input_mask = (rm_input[:, None] < M) & (rn[None, :] < N)
 
         # Compute input offset and load local shard data once
-        input_base_m = rm_input[:, None] * stride_in_m
+        input_base_m = rm_input[:, None].to(tl.int64) * stride_in_m
         input_base_n = rn[None, :] * stride_in_n
         input_offset = input_base_m + input_base_n
         input_ptr_source = input_ptr + input_offset
@@ -254,7 +254,7 @@ def persistent_all_gather_partitioned(
         combined_mask = input_mask & output_mask
 
         # Compute output offset
-        output_base_m = rm_output[:, None] * stride_out_m
+        output_base_m = rm_output[:, None].to(tl.int64) * stride_out_m
         output_base_n = rn[None, :] * stride_out_n
         output_offset = output_base_m + output_base_n
         output_ptr_target = output_ptr + output_offset
