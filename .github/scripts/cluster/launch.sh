@@ -28,8 +28,11 @@
 #                           KEY=VALUE pairs (NCCL_*/RCCL_* only), e.g. which NICs
 #                           and RoCE GID index to use. They reach the command.
 #
-# If the image is not saved yet, it is first built in a 1-node job (time limit
-# IRIS_CLUSTER_BUILD_TIME, default 1:30:00): the build compiles Triton.
+# If the image is not saved yet, it has to be built first (the build compiles
+# Triton). A 1-node job builds it in place, then runs the command on the same
+# node, with its time limit raised to IRIS_CLUSTER_BUILD_TIME (default 1:30:00)
+# if that is longer. A multi-node job first builds it in a separate 1-node job,
+# so that the other nodes are not held while one of them builds.
 #
 # A cancelled workflow signals this script, which cancels the job; node.sh's
 # container goes with it.
@@ -180,9 +183,30 @@ run_with_retries() {
 
 # shellcheck source=image.sh
 source .github/scripts/cluster/image.sh
+# seconds <[D-]H:MM:SS or M:SS>
+seconds() {
+    local t=$1 d=0 h=0 m=0 sec=0
+    if [[ "$t" == *-* ]]; then d=${t%%-*}; t=${t#*-}; fi
+    IFS=: read -r -a parts <<< "$t"
+    case ${#parts[@]} in
+        3) h=${parts[0]} m=${parts[1]} sec=${parts[2]} ;;
+        2) m=${parts[0]} sec=${parts[1]} ;;
+        1) m=${parts[0]} ;;
+    esac
+    echo $((10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$sec))
+}
+
 if [ ! -f "$IMAGE_SAVED" ]; then
-    echo "[launch] no saved $IMAGE; building it on one node first"
-    run_with_retries 1 "${IRIS_CLUSTER_BUILD_TIME:-1:30:00}" --image-only
+    BUILD_TIME=${IRIS_CLUSTER_BUILD_TIME:-1:30:00}
+    if [ "$NODES" = 1 ]; then
+        echo "[launch] no saved $IMAGE; the job builds it before running the command"
+        if [ "$(seconds "$BUILD_TIME")" -gt "$(seconds "$TIME")" ]; then
+            TIME=$BUILD_TIME
+        fi
+    else
+        echo "[launch] no saved $IMAGE; building it on one node first"
+        run_with_retries 1 "$BUILD_TIME" --image-only
+    fi
 fi
 
 # One port per job, for multi-node commands (MASTER_PORT in the container).

@@ -60,7 +60,8 @@ jobs:
   ccl-benchmark:
     name: CCL benchmark (Iris vs RCCL, MI355X)
     runs-on: [self-hosted, mi355x-slurm]
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 360 }}
+    # PRs: a few minutes normally; up to ~1.5 h when the run has to build a new image.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 120 || 360 }}
 
     # Dispatch inputs are bound to environment variables rather than
     # interpolated into run: blocks. ${{ }} expansion happens before the shell
