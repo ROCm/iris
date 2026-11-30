@@ -16,9 +16,9 @@ name: Iris CCL Benchmark (Iris vs RCCL)
 # The scheduler settings are repository variables (IRIS_CLUSTER_ACCOUNT,
 # IRIS_CLUSTER_QOS, optional IRIS_CLUSTER_PARTITION, IRIS_CLUSTER_GRES,
 # IRIS_CLUSTER_CACHE); until IRIS_CLUSTER_ACCOUNT is set, the job is skipped
-# rather than left queued. Pull requests from forks run in the `cluster-ci`
-# environment, whose required reviewers approve each run, so code from a fork
-# never reaches the cluster unreviewed.
+# rather than left queued. Like the other self-hosted jobs, runs from
+# contributors without write access wait for a maintainer's approval (the
+# repository's fork pull request approval setting).
 on:
   pull_request:
     branches: [ main ]
@@ -60,7 +60,6 @@ jobs:
     name: CCL benchmark (Iris vs RCCL, MI355X)
     if: vars.IRIS_CLUSTER_ACCOUNT != ''
     runs-on: [self-hosted, mi355x-slurm]
-    environment: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'cluster-ci' || '' }}
     timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 360 }}
 
     # Dispatch inputs are bound to environment variables rather than
