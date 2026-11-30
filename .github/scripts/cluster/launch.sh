@@ -16,8 +16,9 @@
 # `sbatch --wait`: a scheduler client held open for the whole run has been seen
 # to be cut off after a few minutes, which ends the job as a timeout.
 #
-# Scheduler settings come from the environment, so workflows can take them from
-# repository variables rather than naming a site's accounts:
+# Scheduler settings come from the environment -- on a self-hosted runner, the
+# .env file in its install directory -- rather than naming a site's accounts in
+# the repository (GitHub withholds repository variables from fork PRs):
 #   IRIS_CLUSTER_ACCOUNT    Slurm account (-A)              required
 #   IRIS_CLUSTER_QOS        Slurm QoS (--qos)               required
 #   IRIS_CLUSTER_PARTITION  Slurm partition (-p)            default: the cluster's default

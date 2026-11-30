@@ -13,12 +13,13 @@ name: Iris CCL Benchmark (Iris vs RCCL)
 # three collectives x 2/4/8 ranks x 16 shapes (2 MiB to 1 GiB) x
 # fp16/bf16/fp8, for Iris and RCCL.
 #
-# The scheduler settings are repository variables (IRIS_CLUSTER_ACCOUNT,
-# IRIS_CLUSTER_QOS, optional IRIS_CLUSTER_PARTITION, IRIS_CLUSTER_GRES,
-# IRIS_CLUSTER_CACHE); until IRIS_CLUSTER_ACCOUNT is set, the job is skipped
-# rather than left queued. Like the other self-hosted jobs, runs from
-# contributors without write access wait for a maintainer's approval (the
-# repository's fork pull request approval setting).
+# The scheduler settings (IRIS_CLUSTER_ACCOUNT, IRIS_CLUSTER_QOS, and the
+# optional ones in .github/scripts/cluster/launch.sh) come from the runner's
+# own environment (the .env file in its install directory), not from
+# repository variables: GitHub does not pass those to pull requests from
+# forks, and many pull requests here come from forks. Like the other
+# self-hosted jobs, runs from contributors without write access wait for a
+# maintainer's approval (the repository's fork pull request approval setting).
 on:
   pull_request:
     branches: [ main ]
@@ -58,7 +59,6 @@ concurrency:
 jobs:
   ccl-benchmark:
     name: CCL benchmark (Iris vs RCCL, MI355X)
-    if: vars.IRIS_CLUSTER_ACCOUNT != ''
     runs-on: [self-hosted, mi355x-slurm]
     timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 360 }}
 
@@ -74,11 +74,6 @@ jobs:
       N_VALUES: ${{ github.event.inputs.n_values || (github.event_name == 'pull_request' && '1024,8192' || '1024,2048,4096,8192') }}
       N_REPEAT: ${{ github.event.inputs.n_repeat || (github.event_name == 'pull_request' && '20' || '50') }}
       JOB_TIME: ${{ github.event_name == 'pull_request' && '0:50:00' || '5:45:00' }}
-      IRIS_CLUSTER_ACCOUNT: ${{ vars.IRIS_CLUSTER_ACCOUNT }}
-      IRIS_CLUSTER_QOS: ${{ vars.IRIS_CLUSTER_QOS }}
-      IRIS_CLUSTER_PARTITION: ${{ vars.IRIS_CLUSTER_PARTITION }}
-      IRIS_CLUSTER_GRES: ${{ vars.IRIS_CLUSTER_GRES }}
-      IRIS_CLUSTER_CACHE: ${{ vars.IRIS_CLUSTER_CACHE }}
 
     steps:
       - name: Checkout repository
