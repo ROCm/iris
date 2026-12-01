@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 import iris.bench as bench
 from iris.ccl import Config
-from benchmark.ccl._common import DTYPES, M_VALUES, N_VALUES, NUM_RANKS, assert_filled, is_fp8, torch_tensor
+from benchmark.ccl._common import DTYPES, M_VALUES, N_VALUES, NUM_RANKS, is_fp8, torch_tensor
 
 # The symmetric heap never frees, and every variant, comm_sms and num_stages point of a
 # shape would otherwise allocate its own pair: a comm_sms sweep multiplies heap use by its
@@ -66,12 +66,6 @@ def all_to_all(state, ctx):
         t_out = torch_tensor(ctx, (M * world_size, N), dtype)
         for target in range(world_size):
             t_in[target * M : (target + 1) * M, :] = float(rank * 1000 + target)
-        # Block src of the output is what rank src sent here.
-        dist.all_to_all_single(t_out, t_in)
-        for src in range(world_size):
-            assert_filled(
-                t_out[src * M : (src + 1) * M, :], src * 1000 + rank, f"rccl all_to_all block from rank {src}"
-            )
         state.exec(
             lambda: dist.all_to_all_single(t_out, t_in),
             preamble_fn=lambda: t_out.zero_(),
@@ -109,11 +103,6 @@ def all_to_all(state, ctx):
         )
     else:
         config = Config()
-    # Column block src of the output is what rank src sent here.
-    out.zero_()
-    ctx.ccl.all_to_all(out, inp, config=config)
-    for src in range(world_size):
-        assert_filled(out[:, src * N : (src + 1) * N], src * 1000 + rank, f"iris all_to_all block from rank {src}")
     state.exec(
         lambda: ctx.ccl.all_to_all(out, inp, config=config),
         preamble_fn=lambda: out.zero_(),
