@@ -97,9 +97,20 @@ job_state() {
     echo "$state"
 }
 
+# launch_failure <squeue reason>: whether a pending job's reason says the
+# scheduler placed it on a node that then could not start it. A node whose agent
+# does not answer still shows as idle, so the scheduler keeps placing jobs there;
+# each such job sits pending ~5 min, then is requeued with, e.g.,
+#   JobLaunchFailure (dispatch confirmation failed (0/1 confirmed): 1 agent timed out)
+# or a "prolog failure" in place of the agent timeout.
+launch_failure() {
+    [[ "$1" == *JobLaunchFailure* || "$1" == *"dispatch confirmation failed"* || "$1" == *"prolog failure"* ]]
+}
+
 # run_job <nodes> <time> <node.sh args...>: submit job.sh, follow its log, and
-# return 0 only if every node reported exit code 0, 2 if some node's GPUs were
-# already in use (those nodes are added to EXCLUDE), else 1. Each node writes
+# return 0 only if every node reported exit code 0; 2 if some node's GPUs were
+# already in use, or the job could not be started on the node(s) it was placed
+# on (either way those nodes are added to EXCLUDE); else 1. Each node writes
 # its own result file, since the scheduler has reported a job whose steps
 # failed as COMPLETED with exit code 0.
 run_job() {
@@ -119,11 +130,28 @@ run_job() {
     touch "$log"
     tail -n +1 -F "$log" 2>/dev/null &
     tailer=$!
-    local unknown=0
+    local unknown=0 placed="" detail reason bad_nodes=""
     while :; do
         state=$(job_state "$JOB")
         case "$state" in
-            PENDING|RUNNING|CONFIGURING|COMPLETING|SUSPENDED|REQUEUED) unknown=0; sleep 20 ;;
+            PENDING)
+                unknown=0
+                # While pending, remember the node(s) the scheduler placed the
+                # job on: once it bounces off them, the requeued job no longer
+                # names them.
+                detail=$(squeue -h -j "$JOB" -o '%R|%N' 2>/dev/null | head -n 1)
+                reason=${detail%%|*}
+                if [ -n "${detail#*|}" ]; then placed=${detail#*|}; fi
+                if launch_failure "$reason"; then
+                    bad_nodes=$placed
+                    echo "[launch] job $JOB could not start on ${bad_nodes:-the node it was placed on}: $reason"
+                    scancel "$JOB" || true
+                    state=LAUNCH_FAILED
+                    break
+                fi
+                sleep 20
+                ;;
+            RUNNING|CONFIGURING|COMPLETING|SUSPENDED|REQUEUED) unknown=0; sleep 20 ;;
             "")
                 # Neither accounting nor the queue knows the job: give a
                 # just-submitted job a few minutes to appear, then give up
@@ -142,6 +170,17 @@ run_job() {
     sleep 5  # let the last lines reach the log
     kill "$tailer" 2>/dev/null || true
     local n rc busy=0 failed=0 result=0
+    if [ "$state" = LAUNCH_FAILED ]; then
+        # Retry elsewhere. If the node could not be told (the job bounced
+        # between two polls), retry anyway: the scheduler may pick another.
+        if [ -n "$bad_nodes" ]; then
+            EXCLUDE="${EXCLUDE:+$EXCLUDE,}$bad_nodes"
+        fi
+        echo "[launch] job $JOB ended: $state"
+        rm -rf "$IRIS_CLUSTER_RESULTS"
+        JOB=""
+        return 2
+    fi
     for ((n = 0; n < nodes; n++)); do
         rc=$(cat "$IRIS_CLUSTER_RESULTS/node$n.rc" 2>/dev/null || echo "no result")
         echo "[launch] job $JOB node $n: $rc"
@@ -167,7 +206,8 @@ run_job() {
 }
 
 # run_with_retries <nodes> <time> <node.sh args...>: run_job, resubmitting
-# without busy nodes up to IRIS_CLUSTER_RETRIES (default 2) times.
+# without nodes that were busy or could not start the job, up to
+# IRIS_CLUSTER_RETRIES (default 2) times.
 EXCLUDE=""
 run_with_retries() {
     local attempt rc
@@ -177,7 +217,7 @@ run_with_retries() {
         if [ "$rc" != 2 ] || [ "$attempt" -ge "${IRIS_CLUSTER_RETRIES:-2}" ]; then
             return "$rc"
         fi
-        echo "[launch] resubmitting without busy nodes: $EXCLUDE"
+        echo "[launch] resubmitting without nodes: ${EXCLUDE:-(none identified)}"
     done
 }
 
