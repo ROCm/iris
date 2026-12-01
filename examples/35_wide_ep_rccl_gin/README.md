@@ -89,6 +89,15 @@ the error messages names the cause:
   full-mesh fabric (on a rail-only fabric it is no substitute for
   `NCCL_CROSS_NIC=0`: RCCL would still open the cross-rail connections);
   `=full` refuses to fall back to rails.
+- **Where the NIC cannot complete RDMA atomics on GPU memory, flags instead of
+  signals.** A GIN signal is an RDMA fetch-and-add on GPU memory; on a NIC
+  virtual function passed into a VM we saw it fail every time (`transport
+  retry counter exceeded`, even for a put to the same rank) while RDMA writes
+  into GPU memory worked. Run there with `IRIS_WIDE_EP_COMPLETION=flags` and
+  `NCCL_IB_PCI_RELAXED_ORDERING=0`: each remote slot is then followed by a plain
+  write of the round number into the sender's flag on the receiver.
+  `gin_smoke.py` tests signals, so it fails on such a platform; the unit tests
+  skip their signal tests under `IRIS_WIDE_EP_COMPLETION=flags`.
 - **RCCL's fallback descriptor stores need a fence, which the shim adds.**
   `csrc/rccl_gin/build.sh` builds with `DWORDX4_INTRINSICS_FORCE_OFF`, since
   Triton's LLVM cannot lower RCCL's system-scope 128-bit stores. The fallback

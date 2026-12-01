@@ -138,6 +138,22 @@ __device__ int32_t iris_gin_put(int64_t comm, int32_t context, int32_t peer, int
   return 0;
 }
 
+// Write the 8-byte `value` to (dst_win, dst_off) on world rank `peer`, with no
+// signal: an inline put, which RCCL's proxy posts as a plain RDMA write. A
+// flag written this way after a put on the same context lands after that
+// put's data, as long as the window is registered without relaxed ordering
+// (NCCL_IB_PCI_RELAXED_ORDERING=0). For platforms where the RDMA atomic that
+// carries a GIN signal cannot target GPU memory.
+__device__ int32_t iris_gin_put_value(int64_t comm, int32_t context, int32_t peer, int64_t dst_win, int64_t dst_off,
+                                      int64_t value) {
+  ncclDevComm const& dc = as_comm(comm);
+  ncclGin gin{dc, context};
+  gin.putValue(ncclTeamWorld(dc), peer, as_win(dst_win), static_cast<size_t>(dst_off), static_cast<uint64_t>(value),
+               ncclGin_None{}, ncclCoopCta{});
+  publish_descriptor();
+  return 0;
+}
+
 // As iris_gin_put, then add `value` to signal `signal` on `peer`. The weak
 // signal guarantees the peer observes this put's data once it observes the
 // increment -- and nothing about any other put, which is why callers send

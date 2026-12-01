@@ -31,6 +31,13 @@ Transport, chosen per destination inside one Triton kernel:
 The kernels read those masks themselves, so routing cannot disagree with the
 backend about which peers are addressable.
 
+``completion="flags"`` (or ``IRIS_WIDE_EP_COMPLETION=flags``) replaces the
+signal on every remote slot with a second put, of the round number into the
+sender's flag on the receiver, which then waits on flags for every source.
+Plain writes only, for platforms where the NIC cannot complete the RDMA atomic
+a GIN signal is on GPU memory; the backend must keep the two puts in order
+(RCCL GIN: ``NCCL_IB_PCI_RELAXED_ORDERING=0``).
+
 Both write into the same buffer on the Iris heap, so a receiver does not care
 which path a slot arrived by.
 
@@ -71,6 +78,7 @@ could be packed straight into the forwarder's staging slot).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -115,9 +123,12 @@ def _exchange_kernel(
     lsa_size,
     n_nodes,
     staging_off,
+    flags_off,
+    epoch,
     CHUNKS: tl.constexpr,
     BLOCK: tl.constexpr,
     BACKEND: tl.constexpr,
+    FLAGS: tl.constexpr,
 ):
     """Program (dst, chunk): move this rank's send slot for ``dst`` into
     ``dst``'s receive slot for this rank. Same-node slots are copied by all
@@ -151,9 +162,15 @@ def _exchange_kernel(
         # No flush: a send slot is next rewritten only after its destination's
         # reply has arrived, which already proves this put completed.
         dst_off = recv_off + tl.cast(rank, tl.int64) * slot_bytes
-        rdma.put_signal(
-            win_ptr + src_off, win_ptr + dst_off, nbytes, rank, dst, heap_bases, rdma_ctx, 0, signal, 1, BACKEND
-        )
+        if FLAGS:
+            # Completion by plain writes: the slot, then this rank's flag there.
+            rdma.put(win_ptr + src_off, win_ptr + dst_off, nbytes, rank, dst, heap_bases, rdma_ctx, 0, BACKEND)
+            flag = win_ptr + flags_off + tl.cast(rank, tl.int64) * 8
+            rdma.put_value(flag, tl.cast(epoch, tl.int64), rank, dst, heap_bases, rdma_ctx, 0, BACKEND)
+        else:
+            rdma.put_signal(
+                win_ptr + src_off, win_ptr + dst_off, nbytes, rank, dst, heap_bases, rdma_ctx, 0, signal, 1, BACKEND
+            )
 
 
 @triton.jit
@@ -176,7 +193,7 @@ def _notify_kernel(win_ptr, heap_bases, flags_off, staging_flags_off, rank, dire
 @triton.jit
 def _forward_kernel(
     win_ptr, heap_bases, rdma_ctx, recv_off, slot_bytes, row_bytes, staging_off, staging_flags_off, signal_off,
-    rank, lsa_size, n_nodes, epoch, BACKEND: tl.constexpr,
+    flags_off, rank, lsa_size, n_nodes, epoch, BACKEND: tl.constexpr, FLAGS: tl.constexpr,
 ):  # fmt: skip
     """Program (sender's load/store rank s, node n): once same-node rank ``s``
     has staged this round's slot for the rank on node ``n`` and this rank's
@@ -196,21 +213,38 @@ def _forward_kernel(
         count = tl.load((win_ptr + stage).to(tl.pointer_type(tl.int64)))
         nbytes = HEADER_BYTES + count * row_bytes
         dst_off = recv_off + tl.cast(src, tl.int64) * slot_bytes
-        rdma.put_signal(
-            win_ptr + stage, win_ptr + dst_off, nbytes, rank, dst, heap_bases, rdma_ctx, 0, signal_off + src, 1,
-            BACKEND,
-        )  # fmt: skip
+        if FLAGS:
+            # The original sender's flag, written after the slot.
+            rdma.put(win_ptr + stage, win_ptr + dst_off, nbytes, rank, dst, heap_bases, rdma_ctx, 0, BACKEND)
+            flag = win_ptr + flags_off + tl.cast(src, tl.int64) * 8
+            rdma.put_value(flag, tl.cast(epoch, tl.int64), rank, dst, heap_bases, rdma_ctx, 0, BACKEND)
+        else:
+            rdma.put_signal(
+                win_ptr + stage, win_ptr + dst_off, nbytes, rank, dst, heap_bases, rdma_ctx, 0, signal_off + src, 1,
+                BACKEND,
+            )  # fmt: skip
 
 
 @triton.jit
-def _wait_kernel(win_ptr, rdma_ctx, flags_off, signal_off, signal_base, direct, epoch, BACKEND: tl.constexpr):
+def _wait_flag(win_ptr, flags_off, src, epoch):
+    """Spin until ``src``'s flag for this exchange reaches ``epoch``, with acquire."""
+    flag = (win_ptr + flags_off).to(tl.pointer_type(tl.int64)) + src
+    while tl.atomic_add(flag, 0, sem="acquire", scope="sys") < epoch:
+        pass
+
+
+@triton.jit
+def _wait_kernel(win_ptr, rdma_ctx, flags_off, signal_off, signal_base, direct, epoch, BACKEND: tl.constexpr,
+                 FLAGS: tl.constexpr):  # fmt: skip
     """Program ``src``: wait until ``src``'s slot for this exchange has landed.
-    Signal ``signal_off + src`` counts only this exchange's puts from ``src``."""
+    Signal ``signal_off + src`` counts only this exchange's puts from ``src``.
+    With FLAGS every source raises its flag here instead: by store if direct,
+    by a put after its slot otherwise."""
     src = tl.program_id(0)
-    if _is_direct(direct, src):
-        flag = (win_ptr + flags_off).to(tl.pointer_type(tl.int64)) + src
-        while tl.atomic_add(flag, 0, sem="acquire", scope="sys") < epoch:
-            pass
+    if FLAGS:
+        _wait_flag(win_ptr, flags_off, src, epoch)
+    elif _is_direct(direct, src):
+        _wait_flag(win_ptr, flags_off, src, epoch)
     else:
         sig = signal_off + src
         # Absolute target: the signal's value when the buffer was made, plus one per round
@@ -309,6 +343,7 @@ class WideEPBuffer:
         topk: int,
         dtype: torch.dtype = torch.bfloat16,
         chunks: int = 16,
+        completion: str | None = None,
     ):
         if getattr(ctx, "rdma", None) is None:
             raise ValueError('WideEPBuffer needs an Iris context created with engines=("rdma",)')
@@ -317,6 +352,8 @@ class WideEPBuffer:
         self.rank = ctx.get_rank()
         self.world = ctx.get_num_ranks()
         self._lsa_size, self._n_nodes, self._forward = self._forwarding_geometry()
+        self.completion = self._completion_mode(completion)
+        self._flags = self.completion == "flags"
         if num_experts % self.world:
             raise ValueError(f"num_experts={num_experts} must divide evenly over {self.world} ranks")
         self.num_experts = num_experts
@@ -373,6 +410,27 @@ class WideEPBuffer:
             self._refuse("the RDMA backend does not reach exactly this rank's rail")
         return lsa_size, self.world // lsa_size, True
 
+    def _completion_mode(self, completion: str | None) -> str:
+        """``"signals"`` (default) or ``"flags"``; ``IRIS_WIDE_EP_COMPLETION``
+        when ``completion`` is None. Must be the same on every rank.
+
+        signals: a remote slot is one put carrying a signal, the backend's
+        native completion. For RCCL GIN that signal is an RDMA atomic on GPU
+        memory, which some platforms cannot complete (seen with a NIC virtual
+        function passed into a VM: every signalled put fails with "transport
+        retry counter exceeded"). flags: a remote slot is a put followed by a
+        put of the round number into the sender's flag on the receiver, plain
+        writes only; it needs the backend to keep the two in order, which
+        ``rdma.flag_completion_problem()`` checks."""
+        mode = (completion or os.environ.get("IRIS_WIDE_EP_COMPLETION", "") or "signals").strip().lower()
+        if mode not in ("signals", "flags"):
+            raise ValueError(f"completion must be 'signals' or 'flags', not {mode!r}")
+        if mode == "flags" and not all(self.rdma.direct):
+            problem = self.rdma.flag_completion_problem()
+            if problem:
+                raise ValueError(f"completion='flags' needs ordered remote writes: {problem}")
+        return mode
+
     def _refuse(self, why: str):
         raise NotImplementedError(
             f"rank {self.rank}: some ranks are reachable neither by load/store nor by the RDMA backend, and {why}, "
@@ -415,8 +473,9 @@ class WideEPBuffer:
             buf, bases, self._rdma_ctx,
             ex.send_off, ex.recv_off, ex.slot_bytes, ex.row_bytes,
             self.rank, self._direct, self._reach, ex.signal_off + self.rank,
-            self._lsa_size, self._n_nodes, ex.staging_off,
-            CHUNKS=self.chunks, BLOCK=1024, BACKEND=self._backend, num_warps=4, extern_libs=self._lib,
+            self._lsa_size, self._n_nodes, ex.staging_off, ex.flags_off, rnd,
+            CHUNKS=self.chunks, BLOCK=1024, BACKEND=self._backend, FLAGS=self._flags, num_warps=4,
+            extern_libs=self._lib,
         )  # fmt: skip
         _notify_kernel[(self.world,)](
             buf, bases, ex.flags_off, ex.staging_flags_off, self.rank, self._direct, self._lsa_size, rnd,
@@ -425,13 +484,13 @@ class WideEPBuffer:
         if self._forward:
             _forward_kernel[(self._lsa_size, self._n_nodes)](
                 buf, bases, self._rdma_ctx, ex.recv_off, ex.slot_bytes, ex.row_bytes,
-                ex.staging_off, ex.staging_flags_off, ex.signal_off,
+                ex.staging_off, ex.staging_flags_off, ex.signal_off, ex.flags_off,
                 self.rank, self._lsa_size, self._n_nodes, rnd,
-                BACKEND=self._backend, num_warps=1, extern_libs=self._lib,
+                BACKEND=self._backend, FLAGS=self._flags, num_warps=1, extern_libs=self._lib,
             )  # fmt: skip
         _wait_kernel[(self.world,)](
             buf, self._rdma_ctx, ex.flags_off, ex.signal_off, self._signal_base, self._direct, rnd,
-            BACKEND=self._backend, num_warps=1, extern_libs=self._lib,
+            BACKEND=self._backend, FLAGS=self._flags, num_warps=1, extern_libs=self._lib,
         )  # fmt: skip
         return self._headers(ex, "recv")
 

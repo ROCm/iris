@@ -14,11 +14,13 @@ Every function here is a *program-wide* operation: all threads of the program
 must reach it in program-uniform control flow (branching on ``tl.program_id``
 is fine, on a per-lane value is not).
 
-Signals: ``put_signal`` adds ``value`` to signal ``signal`` on ``to_rank``, and
+Completion: ``put_signal`` adds ``value`` to signal ``signal`` on ``to_rank``, and
 ``wait_signal`` blocks until the local signal is at least ``least`` -- an
 *absolute* value, not a count past the last wait. A caller that waits
 repeatedly keeps its own running target (or reads a baseline first with
-``ctx.rdma.read_signals``).
+``ctx.rdma.read_signals``). Where the NIC cannot complete the RDMA atomic a
+signal is, ``put`` followed by ``put_value`` into a flag the receiver polls
+does the same job with plain writes.
 """
 
 import triton
@@ -76,6 +78,21 @@ def put(from_ptr, to_ptr, nbytes, from_rank, to_rank, heap_bases, rdma_ctx, cont
             _offset(from_ptr, from_rank, heap_bases),
             nbytes,
         )
+
+
+@triton.jit
+def put_value(to_ptr, value, from_rank, to_rank, heap_bases, rdma_ctx, context, BACKEND: tl.constexpr):
+    """Write the int64 ``value`` to ``to_ptr``'s counterpart on ``to_rank``,
+    with no signal. After a ``put`` on the same context it lands after that
+    put's data, provided the backend registers memory with strict ordering
+    (RCCL GIN: ``NCCL_IB_PCI_RELAXED_ORDERING=0``), so the receiver can poll it
+    as a completion flag. For platforms where a signal's RDMA atomic cannot
+    target GPU memory; see the backend's ``flag_completion_problem()``."""
+    tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
+    if BACKEND == RCCL_GIN:
+        comm = tl.load(rdma_ctx)
+        win = tl.load(rdma_ctx + 1)
+        rccl_gin.put_value(comm, context, to_rank, win, _offset(to_ptr, from_rank, heap_bases), value)
 
 
 @triton.jit

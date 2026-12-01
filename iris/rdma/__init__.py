@@ -22,6 +22,8 @@ A backend is a class with this host interface (see :class:`RdmaBackend`):
   Usually every peer; RCCL GIN connected along rails only (rail-only fabrics)
   reaches just the peers on this rank's rail, and a peer that is neither
   ``direct`` nor ``rdma_reachable`` needs a hop through one that is.
+- ``flag_completion_problem()``: why ``put`` then ``put_value`` might not land
+  in order on the receiver (so a flag cannot stand in for a signal), or None.
 - ``BACKEND_ID``: the constexpr the device functions dispatch on.
 - ``extern_libs()``: the ``extern_libs`` launch kwarg for kernels that call
   :mod:`iris.rdma.device` (empty if the backend links nothing).
@@ -82,6 +84,11 @@ class RdmaBackend:
         """Per peer, whether the device functions may target it. Every peer,
         unless the backend says otherwise."""
         return tuple(True for _ in self.direct)
+
+    def flag_completion_problem(self) -> str | None:
+        """Why a ``put_value`` flag written after a ``put`` might become visible
+        on the receiver before the put's data, or None if it cannot."""
+        return None
 
     def allocate_heap(self, nbytes: int) -> HeapRegion:
         """Collective; only for ``provides_heap`` backends."""

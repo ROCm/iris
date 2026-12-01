@@ -196,10 +196,17 @@ send slots after every destination has replied to the previous round.
 - On a rail-only fabric, `NCCL_CROSS_NIC=0` (see Routing). Without it, RCCL's
   GIN and RMA connections cross rails once cuMem is on, and the first transfer
   over one fails with `local access violation`, even in plain collectives.
-- RDMA atomics into GPU memory. Every GIN signal is an RDMA fetch-and-add on a
-  signal word in GPU memory. A platform where the NIC can write GPU memory but
-  not complete atomics on it (seen with a NIC virtual function passed into a
-  VM) fails every signalled put with `transport retry counter exceeded`.
+- RDMA atomics into GPU memory, for signals. Every GIN signal is an RDMA
+  fetch-and-add on a signal word in GPU memory. A platform where the NIC can
+  write GPU memory but not complete atomics on it (seen with a NIC virtual
+  function passed into a VM) fails every signalled put with `transport retry
+  counter exceeded`. Wide EP can complete without signals there:
+  `completion="flags"` (or `IRIS_WIDE_EP_COMPLETION=flags`) follows each
+  remote slot with a `put_value` of the round number into the sender's flag on
+  the receiver, plain writes only. The flag must land after the slot, so RCCL
+  must register memory without PCIe relaxed ordering:
+  `NCCL_IB_PCI_RELAXED_ORDERING=0` (checked by the backend's
+  `flag_completion_problem()`).
 - Enough open files for RCCL's cuMem sharing. The provider raises the soft
   limit itself, and raises `RcclGinUnavailable` on every rank together if the
   hard limit is too low.

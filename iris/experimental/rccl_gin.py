@@ -58,6 +58,7 @@ __all__ = [
     "DeviceComm",
     "extern_libs",
     "put",
+    "put_value",
     "put_signal",
     "flush",
     "flush_timeout",
@@ -364,6 +365,7 @@ def _extern(fn_name: str, arg_types: list, ret_type):
 _i32, _i64 = tl.int32, tl.int64
 _lsa_ptr = _extern("iris_gin_lsa_ptr", [_i64, _i64, _i32], _i64)
 _put = _extern("iris_gin_put", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64], _i32)
+_put_value = _extern("iris_gin_put_value", [_i64, _i32, _i32, _i64, _i64, _i64], _i32)
 _put_signal = _extern("iris_gin_put_signal", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i32, _i64], _i32)
 _flush = _extern("iris_gin_flush", [_i64, _i32], _i32)
 _flush_timeout = _extern("iris_gin_flush_timeout", [_i64, _i32, _i64], _i32)
@@ -384,6 +386,24 @@ def put(comm, context, peer, dst_win, dst_offset, src_win, src_offset, nbytes):
         tl.cast(src_win, tl.int64),
         tl.cast(src_offset, tl.int64),
         tl.cast(nbytes, tl.int64),
+    )
+
+
+@triton.jit
+def put_value(comm, context, peer, dst_win, dst_offset, value):
+    """Write the int64 ``value`` to ``dst_win+dst_offset`` on world rank ``peer``,
+    with no signal: RCCL's proxy posts it as a plain RDMA write, not the RDMA
+    atomic a signal is. After a ``put`` on the same context it lands after that
+    put's data, provided windows are registered without PCIe relaxed ordering
+    (``NCCL_IB_PCI_RELAXED_ORDERING=0``), so it can serve as a completion flag
+    where the NIC cannot complete atomics on GPU memory."""
+    _put_value(
+        tl.cast(comm, tl.int64),
+        tl.cast(context, tl.int32),
+        tl.cast(peer, tl.int32),
+        tl.cast(dst_win, tl.int64),
+        tl.cast(dst_offset, tl.int64),
+        tl.cast(value, tl.int64),
     )
 
 
@@ -886,6 +906,18 @@ class RcclGinBackend(RdmaBackend):
     @property
     def gin_available(self) -> bool:
         return self.provider.gin_available
+
+    def flag_completion_problem(self) -> str | None:
+        """RCCL registers windows with PCIe relaxed ordering when it can, which
+        lets a later write overtake an earlier one on its way into GPU memory.
+        Only RCCL's own signal buffer is exempt. NCCL_IB_PCI_RELAXED_ORDERING=0
+        turns it off for every registration, which is read when RCCL starts."""
+        if os.environ.get("NCCL_IB_PCI_RELAXED_ORDERING", "").strip() != "0":
+            return (
+                "set NCCL_IB_PCI_RELAXED_ORDERING=0 before RCCL starts; with relaxed ordering a flag "
+                "can become visible before the data put ahead of it"
+            )
+        return None
 
     @property
     def gin_connection(self) -> str:

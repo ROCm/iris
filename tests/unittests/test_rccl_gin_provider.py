@@ -43,6 +43,12 @@ from iris.experimental import rccl_gin  # importing loads nothing; the shim load
 from iris.rdma import device as rdma
 
 BLOCK = 1024  # int32 words per block
+
+# IRIS_WIDE_EP_COMPLETION=flags declares a platform whose NIC cannot complete
+# the RDMA atomic a GIN signal is (on GPU memory): tests that need signals would
+# hang there, so they skip.
+_NO_SIGNALS = os.environ.get("IRIS_WIDE_EP_COMPLETION", "").strip().lower() == "flags"
+needs_signals = pytest.mark.skipif(_NO_SIGNALS, reason="IRIS_WIDE_EP_COMPLETION=flags: GIN signals unavailable here")
 MAX_POLLS = 20_000_000  # bounds every GIN wait, so a lost message fails rather than hangs
 FLUSH_CYCLES = 4_000_000_000  # flush_timeout bound: about 2 s, vs microseconds when healthy
 FLUSH_ROUNDS = 4  # the first put+flush in a process got through even when broken
@@ -145,6 +151,52 @@ def test_plan_window_forwarding_layout(world, lsa):
     assert d.staging_off % 16 == 0 and c.staging_off % 16 == 0
     assert d.staging_flags_off % 8 == 0 and c.staging_flags_off % 8 == 0
     assert total >= spans[-1][1] and total % 4096 == 0
+
+
+class _FakeRdma:
+    def __init__(self, direct, problem=None):
+        self.direct = direct
+        self._problem = problem
+
+    def flag_completion_problem(self):
+        return self._problem
+
+
+@pytest.mark.parametrize(
+    "arg,env,direct,problem,expected",
+    [
+        (None, None, (True, False), None, "signals"),  # default
+        ("flags", None, (True, False), None, "flags"),
+        (None, "flags", (True, False), None, "flags"),  # environment
+        ("signals", "flags", (True, False), None, "signals"),  # argument wins
+        ("FLAGS", None, (True, True), "unordered", "flags"),  # all direct: no remote writes to order
+    ],
+)
+def test_wide_ep_completion_mode(monkeypatch, arg, env, direct, problem, expected):
+    from types import SimpleNamespace
+
+    from iris.experimental.wide_ep import WideEPBuffer
+
+    if env is None:
+        monkeypatch.delenv("IRIS_WIDE_EP_COMPLETION", raising=False)
+    else:
+        monkeypatch.setenv("IRIS_WIDE_EP_COMPLETION", env)
+    fake = SimpleNamespace(rdma=_FakeRdma(direct, problem))
+    assert WideEPBuffer._completion_mode(fake, arg) == expected
+
+
+@pytest.mark.parametrize(
+    "arg,problem,match", [("wires", None, "signals' or 'flags"), ("flags", "unordered", "unordered")]
+)
+def test_wide_ep_completion_mode_refuses(monkeypatch, arg, problem, match):
+    from types import SimpleNamespace
+
+    from iris.experimental.wide_ep import WideEPBuffer
+
+    monkeypatch.delenv("IRIS_WIDE_EP_COMPLETION", raising=False)
+    fake = SimpleNamespace(rdma=_FakeRdma((True, False), problem))
+    with pytest.raises(ValueError, match=match):
+        WideEPBuffer._completion_mode(fake, arg)
 
 
 def test_plan_window_forwarding_needs_whole_teams():
@@ -277,6 +329,7 @@ def _reach(provider):
     return torch.tensor(lst, dtype=torch.int32, device="cuda"), [int(r) for r in lst]
 
 
+@needs_signals
 def test_gin_put_signal_reaches_every_peer(provider, device_comm):
     """Every rank GIN-puts a tagged block to every rank GIN reaches, itself
     included: everyone with full connectivity, its rail with rail-only. The
@@ -318,6 +371,7 @@ def _gin_put_then_flush(comm, win, rank, reach, flushed, cycles, BLOCK: tl.const
         tl.store(flushed + peer, 0)
 
 
+@needs_signals
 def test_flush_after_put_in_same_kernel(provider, device_comm):
     """flush must see a put issued earlier in the same kernel. The put's queue
     descriptor has to reach RCCL's CPU proxy while the kernel still runs.
@@ -426,6 +480,7 @@ def _rdma_wait_all(rdma_ctx, signal_base, reach, BACKEND: tl.constexpr):
         rdma.wait_signal(rdma_ctx, 0, src, tl.load(signal_base + src) + 1, BACKEND)
 
 
+@needs_signals
 def test_rdma_put_signal_reaches_every_peer(rdma_ctx):
     """iris.rdma.device put_signal/wait_signal with heap pointers, to every
     rank the backend reaches (``rdma_reachable``) including itself, over the
@@ -471,8 +526,9 @@ def test_rdma_device_barrier_needs_direct_peers(rdma_ctx):
 # ── wide EP ──────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("completion", [pytest.param("signals", marks=needs_signals), "flags"])
 @pytest.mark.parametrize("hidden", [256, 7])  # 7: bf16 token of 14 bytes, metadata needs padding
-def test_wide_ep_round_trip(rdma_ctx, hidden):
+def test_wide_ep_round_trip(rdma_ctx, hidden, completion):
     """dispatch -> local experts -> combine equals the reference computed
     locally. Expert e scales its input by (e + 1), so the reference is exact
     up to bf16 rounding and needs no communication."""
@@ -482,7 +538,9 @@ def test_wide_ep_round_trip(rdma_ctx, hidden):
     ws, me = ctx.get_num_ranks(), ctx.get_rank()
     epr, topk, tokens = 2, 3, 64
     num_experts = epr * ws
-    buf = WideEPBuffer(ctx, num_experts, hidden, tokens, topk)
+    if completion == "flags" and not all(ctx.rdma.direct) and ctx.rdma.flag_completion_problem():
+        pytest.skip(f"flags need ordered remote writes: {ctx.rdma.flag_completion_problem()}")
+    buf = WideEPBuffer(ctx, num_experts, hidden, tokens, topk, completion=completion)
     dev = buf.buffer.device
     gen = torch.Generator(device=dev).manual_seed(1234 + me)
 
