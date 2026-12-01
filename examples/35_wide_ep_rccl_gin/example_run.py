@@ -77,8 +77,13 @@ def main():
     rank, world = dist.get_rank(), dist.get_world_size()
     num_experts = args.experts_per_rank * world
 
-    # The heap is one RCCL window and cannot grow: size it for the buffer
-    *_, buf_bytes = _plan_window(world, args.hidden * 2, args.tokens, args.topk)
+    # The heap is one RCCL window and cannot grow: size it for the buffer. With
+    # GIN connected along rails only (rail-only fabrics), the buffer also holds
+    # staging slots for forwarding; whether it will is known only once the
+    # context exists, so reserve for it whenever ranks span nodes.
+    local = int(os.environ.get("LOCAL_WORLD_SIZE", world))
+    forward_lsa = local if local < world else 0
+    *_, buf_bytes = _plan_window(world, args.hidden * 2, args.tokens, args.topk, forward_lsa_size=forward_lsa)
     ctx = iris.iris(buf_bytes + (1 << 20), engines=("rdma",), rdma_backend="rccl_gin", device=local_rank)
     buf = WideEPBuffer(ctx, num_experts, args.hidden, args.tokens, args.topk)
     provider = ctx.rdma.provider

@@ -70,6 +70,42 @@ GIN_TYPE_NAMES = {0: "none", 2: "proxy", 4: "gpi", 6: "rocshmem_gda", 7: "anvil_
 
 _MIN_RCCL_VERSION = 23000  # first RCCL with the GIN device API
 
+_GIN_CONNECTIONS = ("auto", "full", "rail")
+
+
+def _gin_connection(gin_type: int, railed_gin_type: int) -> tuple[str, int]:
+    """How GIN is connected, and through which backend: ``("full", type)``,
+    ``("rail", type)`` or ``("none", 0)``, from what RCCL reports.
+
+    RCCL reports ``ginType`` only when GIN reaches every rank. On a rail-only
+    fabric (NIC k reaches only NIC k on other nodes) that full mesh cannot
+    work, NCCL_CROSS_NIC=0 is required, and RCCL then connects GIN along rails
+    only and reports the backend as ``railedGinType`` alone.
+
+    ``IRIS_RCCL_GIN_CONNECTION`` (``auto``, the default, ``full`` or ``rail``)
+    overrides the choice: ``rail`` uses rail connectivity where RCCL connected
+    GIN to every rank, so rail routing can be tested on a full-mesh fabric (on
+    a rail-only one it does not replace NCCL_CROSS_NIC=0, without which RCCL
+    still opens cross-rail connections); ``full`` fails instead of falling
+    back to rails. It must be the same on every rank.
+    """
+    want = os.environ.get("IRIS_RCCL_GIN_CONNECTION", "auto").strip().lower() or "auto"
+    if want not in _GIN_CONNECTIONS:
+        raise ValueError(f"IRIS_RCCL_GIN_CONNECTION must be one of {', '.join(_GIN_CONNECTIONS)}, not {want!r}")
+    if gin_type and want in ("auto", "full"):
+        return "full", gin_type
+    # RCCL reports the backend as railed whenever GIN is up at all, full mesh included.
+    railed = railed_gin_type or gin_type
+    if want == "full" and railed:
+        raise RcclGinUnavailable(
+            "IRIS_RCCL_GIN_CONNECTION=full, but RCCL connected GIN along rails only (NCCL_CROSS_NIC=0?). "
+            "Unset it to use rail connectivity, or allow cross-rail traffic if the fabric carries it."
+        )
+    if railed:
+        return "rail", railed
+    return "none", 0
+
+
 # With cuMem, RCCL shares every mapped peer buffer as a file descriptor over a
 # Unix socket, and each communicator in the process does so separately (torch's
 # own process group is one). Eight ranks with two communicators already exceed
@@ -442,11 +478,11 @@ def _load_host_lib() -> ctypes.CDLL:
         "iris_gin_get_unique_id": ([ctypes.c_char_p], ctypes.c_int),
         "iris_gin_comm_init": ([vpp, ctypes.c_int, ctypes.c_char_p, ctypes.c_int], ctypes.c_int),
         "iris_gin_comm_destroy": ([vp], ctypes.c_int),
-        "iris_gin_comm_query": ([vp, ip, ip, ip], ctypes.c_int),
+        "iris_gin_comm_query": ([vp, ip, ip, ip, ip], ctypes.c_int),
         "iris_gin_window_alloc": ([vp, ctypes.c_size_t, vpp, vpp], ctypes.c_int),
         "iris_gin_window_free": ([vp, vp, vp], ctypes.c_int),
         "iris_gin_devcomm_create": (
-            [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, vpp, vpp, ip, ip, ip, ip, ip],
+            [vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, vpp, vpp, ip, ip, ip, ip, ip],
             ctypes.c_int,
         ),
         "iris_gin_devcomm_destroy": ([vp], ctypes.c_int),
@@ -554,10 +590,14 @@ class RcclGinProvider:
         )
         self._comm = comm
 
-        device_api, gin_type, n_lsa = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        device_api, gin_type, railed_gin_type, n_lsa = (ctypes.c_int() for _ in range(4))
         self._check(
             self._lib.iris_gin_comm_query(
-                self._comm, ctypes.byref(device_api), ctypes.byref(gin_type), ctypes.byref(n_lsa)
+                self._comm,
+                ctypes.byref(device_api),
+                ctypes.byref(gin_type),
+                ctypes.byref(railed_gin_type),
+                ctypes.byref(n_lsa),
             ),
             "ncclCommQueryProperties",
         )
@@ -574,8 +614,14 @@ class RcclGinProvider:
                 "NCCL_DMABUF_ENABLE=1 and a working RDMA NIC. NCCL_DEBUG=INFO "
                 "NCCL_DEBUG_SUBSYS=INIT,NET says which condition failed."
             )
-        self.gin_type = gin_type.value
         self.num_lsa_teams = n_lsa.value
+        try:
+            self.gin_connection, self.gin_type = _gin_connection(gin_type.value, railed_gin_type.value)
+        except (RcclGinUnavailable, ValueError):
+            # Same properties and environment on every rank, so all of them get here.
+            self._check(self._lib.iris_gin_comm_destroy(self._comm), "ncclCommDestroy")
+            self._comm = None
+            raise
 
         self._windows: list[tuple[int, int]] = []  # (ptr, handle)
         self._devcomms: list[int] = []  # host-side handles
@@ -607,6 +653,13 @@ class RcclGinProvider:
             )
         if not self.gin_available:
             _log.info("rccl_gin: no GIN backend; every peer is load/store reachable, so none is needed")
+        elif self.gin_connection == "rail":
+            _log.info(
+                "rccl_gin: GIN connected along rails only: of the ranks outside this load/store team, GIN reaches "
+                "the %d with load/store rank %d",
+                self.num_lsa_teams - 1,
+                self.lsa_rank,
+            )
 
     def _check(self, result: int, what: str):
         if result != 0:
@@ -617,7 +670,19 @@ class RcclGinProvider:
     def gin_available(self) -> bool:
         """Whether RCCL brought up a GIN backend. Without one, every peer is
         direct and the GIN device functions must not be called."""
-        return self.gin_type != 0
+        return self.gin_connection != "none"
+
+    def gin_reachable(self, rank: int) -> bool:
+        """Whether the GIN device functions may target ``rank``: every rank with
+        ``gin_connection == "full"``; with ``"rail"``, only the ranks on this
+        rank's rail, i.e. with the same load/store rank in their team (RCCL's
+        rail team: stride ``lsa_size``). Load/store peers need no GIN, but this
+        rank itself is on its own rail."""
+        if self.gin_connection == "full":
+            return True
+        if self.gin_connection == "rail":
+            return rank % self.lsa_size == self.lsa_rank
+        return False
 
     @property
     def gin_type_name(self) -> str:
@@ -678,6 +743,7 @@ class RcclGinProvider:
         self._check(
             self._lib.iris_gin_devcomm_create(
                 self._comm,
+                1 if self.gin_connection == "rail" else 0,
                 context_count,
                 signal_count,
                 0,
@@ -709,8 +775,10 @@ class RcclGinProvider:
         )
 
     def device_comm(self, signal_count: int, context_count: int = 1) -> DeviceComm:
-        """Collectively create a device communicator with full GIN connectivity
-        and ``signal_count`` signals (ids ``0..signal_count-1``).
+        """Collectively create a device communicator with ``signal_count``
+        signals (ids ``0..signal_count-1``) and GIN connected as
+        ``gin_connection`` says: to every rank, or along rails only, in which
+        case the GIN device functions may only target ranks ``gin_reachable``.
 
         Without a GIN backend (``gin_available`` is False) it has no GIN
         resources, and the GIN device functions must not be called on it;
@@ -812,8 +880,17 @@ class RcclGinBackend(RdmaBackend):
         return self._direct
 
     @property
+    def rdma_reachable(self) -> tuple[bool, ...]:
+        return tuple(self.provider.gin_reachable(r) for r in range(self.provider.get_num_ranks()))
+
+    @property
     def gin_available(self) -> bool:
         return self.provider.gin_available
+
+    @property
+    def gin_connection(self) -> str:
+        """``"full"``, ``"rail"`` or ``"none"``; see :meth:`RcclGinProvider.gin_reachable`."""
+        return self.provider.gin_connection
 
     @property
     def gin_type_name(self) -> str:

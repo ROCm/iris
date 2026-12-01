@@ -32,7 +32,7 @@ FLUSH_CYCLES = tl.constexpr(4_000_000_000)  # flush_timeout bound, about 2 s
 
 @triton.jit
 def _send_kernel(
-    win_ptr, heap_bases, comm, win, flags_off, rank, direct, epoch, flushed,
+    win_ptr, heap_bases, comm, win, flags_off, rank, direct, reach, epoch, flushed,
     BLOCK: tl.constexpr, DIRECT: tl.constexpr, GIN: tl.constexpr,
 ):  # fmt: skip
     peer = tl.program_id(0)
@@ -51,7 +51,8 @@ def _send_kernel(
             flag = (win_ptr + flags_off).to(tl.pointer_type(tl.int64)) + rank
             iris.atomic_xchg(flag, tl.cast(epoch, tl.int64), rank, peer, heap_bases, sem="release", scope="sys")
     if GIN:
-        if not is_direct:
+        # reach: GIN connected along rails only does not reach every peer.
+        if (not is_direct) and (tl.load(reach + peer) != 0):
             rccl_gin.put_signal(comm, 0, peer, win, dst_off, win, src_off, BLOCK * 4, rank, 1)
             # Not needed for correctness here (the receiver's signal is the
             # completion); exercises flush seeing a put from the same kernel.
@@ -95,11 +96,15 @@ def main():
 
     direct_list = w.address_map.direct
     direct = torch.tensor(direct_list, dtype=torch.int32, device="cuda")
+    reach_list = [prov.gin_reachable(s) for s in range(world)]
+    reach = torch.tensor(reach_list, dtype=torch.int32, device="cuda")
     n_direct = sum(direct_list)
+    n_gin = sum(1 for s in range(world) if reach_list[s] and not direct_list[s])
     if rank == 0:
         print(
-            f"RCCL {prov.rccl_version}, GIN backend {prov.gin_type_name}, {world} ranks, "
-            f"{n_direct} direct + {world - n_direct} GIN peers per rank",
+            f"RCCL {prov.rccl_version}, GIN backend {prov.gin_type_name} ({prov.gin_connection}), {world} ranks, "
+            f"{n_direct} direct + {n_gin} GIN peers per rank"
+            + (f"; {world - n_direct - n_gin} on other rails, not exercised" if world - n_direct - n_gin else ""),
             flush=True,
         )
 
@@ -107,7 +112,7 @@ def main():
     if paths not in ("both", "direct", "gin"):
         raise ValueError(f"SMOKE_PATHS must be both, direct or gin, not {paths!r}")
     use_direct, use_gin = paths in ("both", "direct"), paths in ("both", "gin")
-    exercised = [s for s in range(world) if (use_direct if direct_list[s] else use_gin)]
+    exercised = [s for s in range(world) if (use_direct if direct_list[s] else use_gin and reach_list[s])]
     want = torch.tensor([int(s in exercised) for s in range(world)], dtype=torch.int32, device="cuda")
 
     words = w.tensor.view(torch.int32)
@@ -128,7 +133,7 @@ def main():
         send.copy_((epoch * 1_000_000 + rank * 1000 + tags)[:, None].expand(world, BLOCK))
         prov.barrier()  # nobody may write into recv before its owner cleared it
         _send_kernel[(world,)](
-            w.tensor, w.address_map.peer_bases, dc.ptr, w.handle, flags_off, rank, direct, epoch, flushed,
+            w.tensor, w.address_map.peer_bases, dc.ptr, w.handle, flags_off, rank, direct, reach, epoch, flushed,
             BLOCK=BLOCK, DIRECT=use_direct, GIN=use_gin, num_warps=4, extern_libs=lib,
         )  # fmt: skip
         _wait_kernel[(world,)](

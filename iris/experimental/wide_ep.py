@@ -18,11 +18,18 @@ Transport, chosen per destination inside one Triton kernel:
 - destinations the RDMA backend marks ``direct`` (``ctx.rdma.direct``; for
   RCCL GIN, RCCL's load/store team: the node, or the fabric domain) get plain
   ``iris.store`` and a release flag (``iris.atomic_xchg``);
-- every other destination gets one ``iris.rdma.device.put_signal``, carrying a
-  weak signal.
+- every other destination the backend reaches (``ctx.rdma.rdma_reachable``)
+  gets one ``iris.rdma.device.put_signal``, carrying a weak signal;
+- a destination it reaches neither way -- on a rail-only fabric, RCCL GIN with
+  ``NCCL_CROSS_NIC=0`` reaches only the ranks with the same load/store rank on
+  other nodes -- takes two hops. The sender copies the slot by ``iris.store``
+  into a staging slot on its *forwarder*, the same-node rank on the
+  destination's rail, and raises a flag there; the forwarder then puts it into
+  the destination's receive slot for the original sender, with that sender's
+  signal. The receiver cannot tell a forwarded slot from a direct one.
 
-The kernels read that ``direct`` mask itself, so routing cannot disagree with
-the backend about which peers are addressable.
+The kernels read those masks themselves, so routing cannot disagree with the
+backend about which peers are addressable.
 
 Both write into the same buffer on the Iris heap, so a receiver does not care
 which path a slot arrived by.
@@ -46,12 +53,20 @@ combine landed, releasing the combine wait early.
 
 No exchange needs a barrier: a rank starts dispatch ``n+1`` only after every
 combine ``n`` reached it, by which point every receiver has finished reading
-what dispatch ``n+1`` overwrites.
+what dispatch ``n+1`` overwrites. Staging slots follow the same argument: a
+sender rewrites its staging slot for destination ``d`` only after ``d``'s reply
+to the previous round arrived, and ``d`` replied only after the forwarder's
+put from that slot landed.
+
+Forwarding layout, per exchange, when needed: ``staging[lsa_size][n_nodes]``
+slots (indexed by the sender's load/store rank and the destination's node),
+then ``lsa_size`` int64 staging flags, one per same-node sender.
 
 Known limits of the prototype: ``dispatch`` synchronises with the host twice
 (token layout and received counts), the receive capacity is the full
-``max_tokens`` per source, and each GIN destination is a single put from one
-workgroup.
+``max_tokens`` per source, each GIN destination is a single put from one
+workgroup, and a forwarded slot is copied once more than it needs to be (it
+could be packed straight into the forwarder's staging slot).
 """
 
 from __future__ import annotations
@@ -95,44 +110,96 @@ def _exchange_kernel(
     row_bytes,
     rank,
     direct,
+    reach,
     signal,
+    lsa_size,
+    n_nodes,
+    staging_off,
     CHUNKS: tl.constexpr,
     BLOCK: tl.constexpr,
     BACKEND: tl.constexpr,
 ):
     """Program (dst, chunk): move this rank's send slot for ``dst`` into
     ``dst``'s receive slot for this rank. Same-node slots are copied by all
-    CHUNKS programs; a GIN slot is one put, issued by chunk 0."""
+    CHUNKS programs; a GIN slot is one put, issued by chunk 0. A slot for a
+    destination GIN does not reach is copied, by all CHUNKS programs, into this
+    rank's staging slot on the forwarder (the same-node rank on ``dst``'s
+    rail), which puts it on."""
     dst = tl.program_id(0)
     chunk = tl.program_id(1)
     src_off = send_off + dst.to(tl.int64) * slot_bytes
-    dst_off = recv_off + tl.cast(rank, tl.int64) * slot_bytes
     count = tl.load((win_ptr + src_off).to(tl.pointer_type(tl.int64)))
     nbytes = HEADER_BYTES + count * row_bytes
-    if _is_direct(direct, dst):
+    direct_dst = _is_direct(direct, dst)
+    cut_off = tl.load(reach + dst) == 0  # neither direct nor reached: forward
+    if direct_dst | cut_off:
+        if direct_dst:
+            to_rank = dst
+            dst_off = recv_off + tl.cast(rank, tl.int64) * slot_bytes
+        else:
+            to_rank = rank - rank % lsa_size + dst % lsa_size  # forwarder: same node, dst's rail
+            pair = (rank % lsa_size) * n_nodes + dst // lsa_size
+            dst_off = staging_off + tl.cast(pair, tl.int64) * slot_bytes
         src = (win_ptr + src_off).to(tl.pointer_type(tl.int64))
         to = (win_ptr + dst_off).to(tl.pointer_type(tl.int64))
         nwords = nbytes // 8
         for start in range(tl.cast(chunk, tl.int64) * BLOCK, nwords, CHUNKS * BLOCK):
             offs = start + tl.arange(0, BLOCK)
             mask = offs < nwords
-            iris.store(to + offs, tl.load(src + offs, mask=mask), rank, dst, heap_bases, mask=mask)
+            iris.store(to + offs, tl.load(src + offs, mask=mask), rank, to_rank, heap_bases, mask=mask)
     elif chunk == 0:
         # No flush: a send slot is next rewritten only after its destination's
         # reply has arrived, which already proves this put completed.
+        dst_off = recv_off + tl.cast(rank, tl.int64) * slot_bytes
         rdma.put_signal(
             win_ptr + src_off, win_ptr + dst_off, nbytes, rank, dst, heap_bases, rdma_ctx, 0, signal, 1, BACKEND
         )
 
 
 @triton.jit
-def _notify_kernel(win_ptr, heap_bases, flags_off, rank, direct, epoch):
-    """Raise this rank's flag on every same-node destination to ``epoch``.
-    A separate launch so that every chunk of _exchange_kernel has finished."""
+def _notify_kernel(win_ptr, heap_bases, flags_off, staging_flags_off, rank, direct, lsa_size, epoch,
+                   FORWARD: tl.constexpr):  # fmt: skip
+    """Raise this rank's flag on every same-node destination to ``epoch``, and
+    with FORWARD its staging flag on every other same-node rank, each of which
+    forwards for one rail. A separate launch so that every chunk of
+    _exchange_kernel has finished."""
     dst = tl.program_id(0)
     if _is_direct(direct, dst):
         flag = (win_ptr + flags_off).to(tl.pointer_type(tl.int64)) + rank
         iris.atomic_xchg(flag, tl.cast(epoch, tl.int64), rank, dst, heap_bases, sem="release", scope="sys")
+        if FORWARD:
+            if dst != rank:
+                sflag = (win_ptr + staging_flags_off).to(tl.pointer_type(tl.int64)) + rank % lsa_size
+                iris.atomic_xchg(sflag, tl.cast(epoch, tl.int64), rank, dst, heap_bases, sem="release", scope="sys")
+
+
+@triton.jit
+def _forward_kernel(
+    win_ptr, heap_bases, rdma_ctx, recv_off, slot_bytes, row_bytes, staging_off, staging_flags_off, signal_off,
+    rank, lsa_size, n_nodes, epoch, BACKEND: tl.constexpr,
+):  # fmt: skip
+    """Program (sender's load/store rank s, node n): once same-node rank ``s``
+    has staged this round's slot for the rank on node ``n`` and this rank's
+    rail, put it into that rank's receive slot for ``s``, with ``s``'s signal.
+    This rank's own slots and its own node need no forwarding."""
+    s = tl.program_id(0)
+    n = tl.program_id(1)
+    me = rank % lsa_size
+    my_node = rank // lsa_size
+    if (s != me) & (n != my_node):
+        sflag = (win_ptr + staging_flags_off).to(tl.pointer_type(tl.int64)) + s
+        while tl.atomic_add(sflag, 0, sem="acquire", scope="sys") < epoch:
+            pass
+        src = my_node * lsa_size + s  # the original sender
+        dst = n * lsa_size + me
+        stage = staging_off + tl.cast(s * n_nodes + n, tl.int64) * slot_bytes
+        count = tl.load((win_ptr + stage).to(tl.pointer_type(tl.int64)))
+        nbytes = HEADER_BYTES + count * row_bytes
+        dst_off = recv_off + tl.cast(src, tl.int64) * slot_bytes
+        rdma.put_signal(
+            win_ptr + stage, win_ptr + dst_off, nbytes, rank, dst, heap_bases, rdma_ctx, 0, signal_off + src, 1,
+            BACKEND,
+        )  # fmt: skip
 
 
 @triton.jit
@@ -160,9 +227,11 @@ class _Exchange:
     row_bytes: int
     flags_off: int  # world int64 flags, one per source
     signal_off: int  # first of world GIN signal ids, one per source
+    staging_off: int = 0  # lsa_size * n_nodes staging slots, if forwarding
+    staging_flags_off: int = 0  # lsa_size int64 staging flags, if forwarding
 
 
-def _plan_window(world: int, x_bytes: int, max_tokens: int, topk: int):
+def _plan_window(world: int, x_bytes: int, max_tokens: int, topk: int, forward_lsa_size: int = 0):
     """Byte layout of a WideEPBuffer's heap buffer, independent of any device.
 
     Returns ``(dispatch, combine, meta_off, total_bytes)``. Each exchange holds
@@ -175,17 +244,37 @@ def _plan_window(world: int, x_bytes: int, max_tokens: int, topk: int):
     ``world`` int64 completion flags follow the slots, and the whole buffer is
     rounded to a 4 KiB page. Dispatch uses GIN signals ``0..world-1``,
     combine ``world..2*world-1``.
+
+    With ``forward_lsa_size`` (the load/store team size, when some ranks are
+    reached only through a forwarder), each exchange also gets
+    ``forward_lsa_size * n_nodes`` staging slots and ``forward_lsa_size``
+    staging flags, after the flags.
     """
     meta_off = _align(x_bytes, 8)
     rows = (_align(meta_off + topk * 8, 16), _align(x_bytes, 16))
     slots = [_HEADER + max_tokens * row for row in rows]
     flags_off = sum(2 * world * slot for slot in slots)
+    end = flags_off + 2 * world * 8
+    staging = [(0, 0), (0, 0)]
+    if forward_lsa_size:
+        if world % forward_lsa_size:
+            raise ValueError(f"{world} ranks do not split into load/store teams of {forward_lsa_size}")
+        n_stage = forward_lsa_size * (world // forward_lsa_size)
+        off = _align(end, 16)
+        staging_offs = []
+        for slot in slots:
+            staging_offs.append(off)
+            off += n_stage * slot
+        for i in range(2):
+            staging[i] = (staging_offs[i], off)
+            off += forward_lsa_size * 8
+        end = off
     regions = []
     off = 0
     for i, (row, slot) in enumerate(zip(rows, slots)):
-        regions.append(_Exchange(off, off + world * slot, slot, row, flags_off + i * world * 8, i * world))
+        regions.append(_Exchange(off, off + world * slot, slot, row, flags_off + i * world * 8, i * world, *staging[i]))
         off += 2 * world * slot
-    return regions[0], regions[1], meta_off, _align(flags_off + 2 * world * 8, 4096)
+    return regions[0], regions[1], meta_off, _align(end, 4096)
 
 
 @dataclass
@@ -227,6 +316,7 @@ class WideEPBuffer:
         self.rdma = ctx.rdma
         self.rank = ctx.get_rank()
         self.world = ctx.get_num_ranks()
+        self._lsa_size, self._n_nodes, self._forward = self._forwarding_geometry()
         if num_experts % self.world:
             raise ValueError(f"num_experts={num_experts} must divide evenly over {self.world} ranks")
         self.num_experts = num_experts
@@ -239,13 +329,16 @@ class WideEPBuffer:
         esize = torch.tensor([], dtype=dtype).element_size()
         self._x_bytes = hidden * esize
 
-        self._dispatch, self._combine, self._meta_off, total = _plan_window(self.world, self._x_bytes, max_tokens, topk)
+        self._dispatch, self._combine, self._meta_off, total = _plan_window(
+            self.world, self._x_bytes, max_tokens, topk, self._lsa_size if self._forward else 0
+        )
 
         self.buffer = ctx.zeros(total, dtype=torch.uint8)  # collective; zero, so every flag starts at 0
         self._heap_bases = ctx.get_heap_bases()
         # The kernels route on this mask: direct peers by iris.store, everyone
         # else by RDMA. The backend gives every direct peer a heap base.
         self._direct = torch.tensor(self.rdma.direct, dtype=torch.int32, device=self.buffer.device)
+        self._reach = torch.tensor(self.rdma.rdma_reachable, dtype=torch.int32, device=self.buffer.device)
         self.comm = self.rdma.device_comm(signal_count=2 * self.world)
         self._rdma_ctx = self.rdma.device_context(self.comm)
         self._signal_base = self.rdma.read_signals(self.comm, count=2 * self.world)  # zeros without GIN
@@ -255,6 +348,36 @@ class WideEPBuffer:
         ctx.barrier()  # every flag is zero before anyone can raise one
 
         self.buffer_bytes = total
+
+    def _forwarding_geometry(self) -> tuple[int, int, bool]:
+        """``(lsa_size, n_nodes, forward)``: the load/store team size and count,
+        and whether some destination needs a forwarder. Forwarding assumes
+        RCCL's layout: equal teams of consecutive ranks (this rank's ``direct``
+        peers), and the RDMA backend reaching exactly the ranks with the same
+        position in their team (a rail). Anything else is refused here rather
+        than misrouted."""
+        direct, reach = self.rdma.direct, self.rdma.rdma_reachable
+        team = [r for r in range(self.world) if direct[r]]
+        lsa_size = len(team)
+        cut_off = [r for r in range(self.world) if not (direct[r] or reach[r])]
+        aligned = team == list(range(team[0], team[0] + lsa_size)) and not self.world % lsa_size
+        aligned = aligned and not team[0] % lsa_size
+        if not aligned:
+            if cut_off:
+                self._refuse("its load/store team is not an aligned block of consecutive ranks")
+            return lsa_size, 1, False
+        if not cut_off:
+            return lsa_size, self.world // lsa_size, False
+        rail = [r for r in range(self.world) if r % lsa_size == self.rank % lsa_size]
+        if any(not reach[r] for r in rail if not direct[r]) or any(reach[r] for r in cut_off):
+            self._refuse("the RDMA backend does not reach exactly this rank's rail")
+        return lsa_size, self.world // lsa_size, True
+
+    def _refuse(self, why: str):
+        raise NotImplementedError(
+            f"rank {self.rank}: some ranks are reachable neither by load/store nor by the RDMA backend, and {why}, "
+            f"so WideEPBuffer cannot forward to them through a same-node rank"
+        )
 
     # ── views into the buffer ───────────────────────────────────────────────
 
@@ -291,13 +414,21 @@ class WideEPBuffer:
         _exchange_kernel[(self.world, self.chunks)](
             buf, bases, self._rdma_ctx,
             ex.send_off, ex.recv_off, ex.slot_bytes, ex.row_bytes,
-            self.rank, self._direct, ex.signal_off + self.rank,
+            self.rank, self._direct, self._reach, ex.signal_off + self.rank,
+            self._lsa_size, self._n_nodes, ex.staging_off,
             CHUNKS=self.chunks, BLOCK=1024, BACKEND=self._backend, num_warps=4, extern_libs=self._lib,
         )  # fmt: skip
         _notify_kernel[(self.world,)](
-            buf, bases, ex.flags_off, self.rank, self._direct, rnd,
-            num_warps=1,
+            buf, bases, ex.flags_off, ex.staging_flags_off, self.rank, self._direct, self._lsa_size, rnd,
+            FORWARD=self._forward, num_warps=1,
         )  # fmt: skip
+        if self._forward:
+            _forward_kernel[(self._lsa_size, self._n_nodes)](
+                buf, bases, self._rdma_ctx, ex.recv_off, ex.slot_bytes, ex.row_bytes,
+                ex.staging_off, ex.staging_flags_off, ex.signal_off,
+                self.rank, self._lsa_size, self._n_nodes, rnd,
+                BACKEND=self._backend, num_warps=1, extern_libs=self._lib,
+            )  # fmt: skip
         _wait_kernel[(self.world,)](
             buf, self._rdma_ctx, ex.flags_off, ex.signal_off, self._signal_base, self._direct, rnd,
             BACKEND=self._backend, num_warps=1, extern_libs=self._lib,

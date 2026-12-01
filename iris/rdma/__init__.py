@@ -18,6 +18,10 @@ A backend is a class with this host interface (see :class:`RdmaBackend`):
 - ``direct``: per peer, whether it is load/store reachable. Iris's ``store``,
   ``load``, atomics and collectives only reach those; every other peer must
   be reached with :mod:`iris.rdma.device`. Its ``heap_bases`` entry is 0.
+- ``rdma_reachable``: per peer, whether :mod:`iris.rdma.device` may target it.
+  Usually every peer; RCCL GIN connected along rails only (rail-only fabrics)
+  reaches just the peers on this rank's rail, and a peer that is neither
+  ``direct`` nor ``rdma_reachable`` needs a hop through one that is.
 - ``BACKEND_ID``: the constexpr the device functions dispatch on.
 - ``extern_libs()``: the ``extern_libs`` launch kwarg for kernels that call
   :mod:`iris.rdma.device` (empty if the backend links nothing).
@@ -72,6 +76,12 @@ class RdmaBackend:
     @property
     def direct(self) -> tuple[bool, ...]:
         raise NotImplementedError
+
+    @property
+    def rdma_reachable(self) -> tuple[bool, ...]:
+        """Per peer, whether the device functions may target it. Every peer,
+        unless the backend says otherwise."""
+        return tuple(True for _ in self.direct)
 
     def allocate_heap(self, nbytes: int) -> HeapRegion:
         """Collective; only for ``provides_heap`` backends."""

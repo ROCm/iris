@@ -75,6 +75,20 @@ the error messages names the cause:
   included: with RCCL 2.30.7, all-to-all becomes 4.6-5.7x slower on 8 GPUs, and
   all-gather 6.4x at 32 MiB per rank (ROCm/rocm-systems#15494). That is why CI
   sets it only for the provider's test file.
+- **On a rail-only fabric, `NCCL_CROSS_NIC=0`.** Where NIC k of a node reaches
+  only NIC k of the others, RCCL's default still connects GIN between every
+  pair of ranks, and the first put across rails fails with `local access
+  violation work queue error`. With `NCCL_CROSS_NIC=0`, RCCL connects GIN along
+  rails only: each rank reaches the ranks with the same load/store rank on
+  other nodes. The provider detects this (`gin_connection == "rail"`,
+  `gin_reachable`, and `rdma_reachable` on the backend); `gin_smoke.py` then
+  exercises only those peers, and `WideEPBuffer` sends to a rank on another
+  rail in two hops: by `iris.store` to the same-node rank on the destination's
+  rail, which puts it on. `IRIS_RCCL_GIN_CONNECTION=rail` makes Iris use rail
+  connectivity where RCCL connected GIN to every rank, to test that path on a
+  full-mesh fabric (on a rail-only fabric it is no substitute for
+  `NCCL_CROSS_NIC=0`: RCCL would still open the cross-rail connections);
+  `=full` refuses to fall back to rails.
 - **RCCL's fallback descriptor stores need a fence, which the shim adds.**
   `csrc/rccl_gin/build.sh` builds with `DWORDX4_INTRINSICS_FORCE_OFF`, since
   Triton's LLVM cannot lower RCCL's system-scope 128-bit stores. The fallback
@@ -191,4 +205,7 @@ without GIN.
   ROCm/rocm-systems#14034 and #14219 (RCCL `develop`; the RCCL 2.30.7 in
   ROCm 10.1 predates them). Its GIN contexts share one queue pair per peer
   unless `NCCL_GIN_NCONNECTIONS` is raised.
+- **Forwarded slots are copied twice.** On a rail-only fabric a slot for
+  another rail is packed into the send buffer, then copied to the forwarder's
+  staging slot; packing it there directly would save the copy.
 - **The heap cannot grow.** It is one RCCL window of `heap_size`.

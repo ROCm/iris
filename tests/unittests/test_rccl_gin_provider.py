@@ -117,6 +117,76 @@ def test_plan_window_layout(world, hidden, max_tokens, topk):
     assert total >= combine.flags_off + world * 8 and total % 4096 == 0
     # Disjoint signal ranges: dispatch [0, world), combine [world, 2 * world).
     assert (dispatch.signal_off, combine.signal_off) == (0, world)
+    assert (dispatch.staging_off, combine.staging_off) == (0, 0), "no staging without forwarding"
+
+
+@pytest.mark.parametrize("world,lsa", [(16, 8), (4, 2), (24, 8)])
+def test_plan_window_forwarding_layout(world, lsa):
+    """With forwarding, each exchange gets lsa * n_nodes staging slots and lsa
+    flags after everything else, disjoint and aligned; the rest is unchanged."""
+    from iris.experimental.wide_ep import _plan_window
+
+    plain = _plan_window(world, 2048, 64, 8)
+    d, c, meta_off, total = _plan_window(world, 2048, 64, 8, forward_lsa_size=lsa)
+    assert (d.send_off, d.recv_off, d.flags_off, c.send_off, c.flags_off, meta_off) == (
+        plain[0].send_off, plain[0].recv_off, plain[0].flags_off, plain[1].send_off, plain[1].flags_off, plain[2],
+    )  # fmt: skip
+    n_stage = lsa * (world // lsa)
+    spans = sorted(
+        [
+            (d.staging_off, d.staging_off + n_stage * d.slot_bytes),
+            (c.staging_off, c.staging_off + n_stage * c.slot_bytes),
+            (d.staging_flags_off, d.staging_flags_off + lsa * 8),
+            (c.staging_flags_off, c.staging_flags_off + lsa * 8),
+        ]
+    )
+    assert spans[0][0] >= c.flags_off + world * 8, "staging follows the flags"
+    assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), f"overlapping regions {spans}"
+    assert d.staging_off % 16 == 0 and c.staging_off % 16 == 0
+    assert d.staging_flags_off % 8 == 0 and c.staging_flags_off % 8 == 0
+    assert total >= spans[-1][1] and total % 4096 == 0
+
+
+def test_plan_window_forwarding_needs_whole_teams():
+    from iris.experimental.wide_ep import _plan_window
+
+    with pytest.raises(ValueError, match="load/store teams"):
+        _plan_window(12, 2048, 64, 8, forward_lsa_size=8)
+
+
+# ── GIN connection choice: pure, no device ───────────────────────────────────
+
+PROXY = 2
+
+
+@pytest.mark.parametrize(
+    "override,gin_type,railed,expected",
+    [
+        ("auto", PROXY, PROXY, ("full", PROXY)),  # full mesh: RCCL reports both
+        ("auto", 0, PROXY, ("rail", PROXY)),  # NCCL_CROSS_NIC=0: railed only
+        ("auto", 0, 0, ("none", 0)),
+        ("rail", PROXY, PROXY, ("rail", PROXY)),  # test rail routing on a full-mesh fabric
+        ("rail", PROXY, 0, ("rail", PROXY)),  # an RCCL without railedGinType
+        ("full", PROXY, PROXY, ("full", PROXY)),
+        ("", PROXY, PROXY, ("full", PROXY)),  # empty means auto
+        ("RAIL", 0, PROXY, ("rail", PROXY)),
+    ],
+)
+def test_gin_connection_choice(monkeypatch, override, gin_type, railed, expected):
+    monkeypatch.setenv("IRIS_RCCL_GIN_CONNECTION", override)
+    assert rccl_gin._gin_connection(gin_type, railed) == expected
+
+
+def test_gin_connection_full_refuses_rails(monkeypatch):
+    monkeypatch.setenv("IRIS_RCCL_GIN_CONNECTION", "full")
+    with pytest.raises(rccl_gin.RcclGinUnavailable, match="along rails only"):
+        rccl_gin._gin_connection(0, PROXY)
+
+
+def test_gin_connection_rejects_unknown(monkeypatch):
+    monkeypatch.setenv("IRIS_RCCL_GIN_CONNECTION", "mesh")
+    with pytest.raises(ValueError, match="IRIS_RCCL_GIN_CONNECTION"):
+        rccl_gin._gin_connection(PROXY, PROXY)
 
 
 # ── the provider's address map ───────────────────────────────────────────────
@@ -174,29 +244,42 @@ def test_iris_store_through_window(provider):
 
 
 @triton.jit
-def _gin_put_to_all(comm, win, rank, BLOCK: tl.constexpr):
+def _gin_put_to_all(comm, win, rank, reach, BLOCK: tl.constexpr):
     """Program ``peer``: put this rank's send block for ``peer`` into ``peer``'s
-    receive slot for this rank, raising signal ``rank`` on ``peer`` by 1."""
+    receive slot for this rank, raising signal ``rank`` on ``peer`` by 1. Only
+    peers GIN reaches (``reach``): connected along rails, it reaches fewer."""
     peer = tl.program_id(0)
     world = tl.num_programs(0)
-    rccl_gin.put_signal(comm, 0, peer, win, (world + rank) * BLOCK * 4, win, peer * BLOCK * 4, BLOCK * 4, rank, 1)
+    if tl.load(reach + peer) != 0:
+        rccl_gin.put_signal(comm, 0, peer, win, (world + rank) * BLOCK * 4, win, peer * BLOCK * 4, BLOCK * 4, rank, 1)
 
 
 @triton.jit
-def _gin_wait_all(comm, signal_base, seen, max_polls):
-    """Program ``src``: bounded wait for signal ``src`` to rise by 1."""
+def _gin_wait_all(comm, signal_base, seen, reach, max_polls):
+    """Program ``src``: bounded wait for signal ``src`` to rise by 1. Sources
+    GIN does not reach are only read: nothing is sent from them."""
     src = tl.program_id(0)
     base = tl.load(signal_base + src)
     v = rccl_gin.read_signal(comm, 0, src) - base
     polls = 0
+    if tl.load(reach + src) == 0:
+        polls = max_polls
     while (v < 1) & (polls < max_polls):
         v = rccl_gin.read_signal(comm, 0, src) - base
         polls += 1
     tl.store(seen + src, v)
 
 
+def _reach(provider):
+    """Per rank, whether GIN reaches it (int32 for kernels, and as a list).
+    Reachability is symmetric: rail peers share a load/store rank."""
+    lst = [provider.gin_reachable(r) for r in range(provider.get_num_ranks())]
+    return torch.tensor(lst, dtype=torch.int32, device="cuda"), [int(r) for r in lst]
+
+
 def test_gin_put_signal_reaches_every_peer(provider, device_comm):
-    """Every rank GIN-puts a tagged block to every rank, itself included. The
+    """Every rank GIN-puts a tagged block to every rank GIN reaches, itself
+    included: everyone with full connectivity, its rail with rail-only. The
     data must be visible once the signal is, with no other synchronisation."""
 
     ws, me = provider.get_num_ranks(), provider.get_rank()
@@ -210,24 +293,29 @@ def test_gin_put_signal_reaches_every_peer(provider, device_comm):
     provider.barrier()
 
     lib = rccl_gin.extern_libs()
-    _gin_put_to_all[(ws,)](device_comm.ptr, w.handle, me, BLOCK=BLOCK, num_warps=4, extern_libs=lib)
-    _gin_wait_all[(ws,)](device_comm.ptr, base, seen, MAX_POLLS, num_warps=4, extern_libs=lib)
+    reach, reach_list = _reach(provider)
+    _gin_put_to_all[(ws,)](device_comm.ptr, w.handle, me, reach, BLOCK=BLOCK, num_warps=4, extern_libs=lib)
+    _gin_wait_all[(ws,)](device_comm.ptr, base, seen, reach, MAX_POLLS, num_warps=4, extern_libs=lib)
     torch.cuda.synchronize()
 
-    assert seen.tolist() == [1] * ws, f"signals seen per source: {seen.tolist()}"
+    assert seen.tolist() == reach_list, f"signals seen per source: {seen.tolist()}, GIN reaches {reach_list}"
     expect = (torch.arange(ws, device=recv.device, dtype=torch.int32) * 1000 + me)[:, None]
-    bad = (recv != expect).any(dim=1).nonzero().flatten().tolist()
+    bad = [r for r in (recv != expect).any(dim=1).nonzero().flatten().tolist() if reach_list[r]]
     assert not bad, f"wrong blocks from ranks {bad}"
     provider.barrier()
 
 
 @triton.jit
-def _gin_put_then_flush(comm, win, rank, flushed, cycles, BLOCK: tl.constexpr):
-    """Program ``peer``: put to ``peer``, then a bounded flush in the same kernel."""
+def _gin_put_then_flush(comm, win, rank, reach, flushed, cycles, BLOCK: tl.constexpr):
+    """Program ``peer``: put to ``peer``, then a bounded flush in the same
+    kernel. Peers GIN does not reach report 0 without a put."""
     peer = tl.program_id(0)
     world = tl.num_programs(0)
-    rccl_gin.put_signal(comm, 0, peer, win, (world + rank) * BLOCK * 4, win, peer * BLOCK * 4, BLOCK * 4, rank, 1)
-    tl.store(flushed + peer, rccl_gin.flush_timeout(comm, 0, cycles))
+    if tl.load(reach + peer) != 0:
+        rccl_gin.put_signal(comm, 0, peer, win, (world + rank) * BLOCK * 4, win, peer * BLOCK * 4, BLOCK * 4, rank, 1)
+        tl.store(flushed + peer, rccl_gin.flush_timeout(comm, 0, cycles))
+    else:
+        tl.store(flushed + peer, 0)
 
 
 def test_flush_after_put_in_same_kernel(provider, device_comm):
@@ -240,18 +328,19 @@ def test_flush_after_put_in_same_kernel(provider, device_comm):
     flushed = torch.full((ws,), -1, dtype=torch.int32, device=w.tensor.device)
     seen = torch.zeros(ws, dtype=torch.int64, device=w.tensor.device)
     lib = rccl_gin.extern_libs()
+    reach, reach_list = _reach(provider)
 
     for rnd in range(FLUSH_ROUNDS):
         base = provider.read_signals(device_comm)
         flushed.fill_(-1)
         provider.barrier()
-        _gin_put_then_flush[(ws,)](device_comm.ptr, w.handle, me, flushed, FLUSH_CYCLES, BLOCK=BLOCK, num_warps=4,
-                                   extern_libs=lib)  # fmt: skip
-        _gin_wait_all[(ws,)](device_comm.ptr, base, seen, MAX_POLLS, num_warps=4, extern_libs=lib)
+        _gin_put_then_flush[(ws,)](device_comm.ptr, w.handle, me, reach, flushed, FLUSH_CYCLES, BLOCK=BLOCK,
+                                   num_warps=4, extern_libs=lib)  # fmt: skip
+        _gin_wait_all[(ws,)](device_comm.ptr, base, seen, reach, MAX_POLLS, num_warps=4, extern_libs=lib)
         torch.cuda.synchronize()
         late = [p for p, f in enumerate(flushed.tolist()) if f]
         assert not late, f"round {rnd}: flush timed out after puts to peers {late}"
-        assert seen.tolist() == [1] * ws, f"round {rnd}: signals seen per source: {seen.tolist()}"
+        assert seen.tolist() == reach_list, f"round {rnd}: signals seen per source: {seen.tolist()}"
     provider.barrier()
 
 
@@ -319,24 +408,28 @@ def test_rdma_heap_takes_iris_store(rdma_ctx):
 
 
 @triton.jit
-def _rdma_put_to_all(send, recv, rank, heap_bases, rdma_ctx, BLOCK: tl.constexpr, BACKEND: tl.constexpr):
+def _rdma_put_to_all(send, recv, rank, heap_bases, rdma_ctx, reach, BLOCK: tl.constexpr, BACKEND: tl.constexpr):
     """Program ``peer``: transport-neutral put of this rank's block for ``peer``
-    into ``peer``'s ``recv[rank]``, raising signal ``rank`` there by 1."""
+    into ``peer``'s ``recv[rank]``, raising signal ``rank`` there by 1, for
+    every peer the backend reaches (``reach``)."""
     peer = tl.program_id(0)
-    rdma.put_signal(send + peer * BLOCK, recv + rank * BLOCK, BLOCK * 4, rank, peer, heap_bases, rdma_ctx, 0, rank, 1,
-                    BACKEND)  # fmt: skip
+    if tl.load(reach + peer) != 0:
+        rdma.put_signal(send + peer * BLOCK, recv + rank * BLOCK, BLOCK * 4, rank, peer, heap_bases, rdma_ctx, 0,
+                        rank, 1, BACKEND)  # fmt: skip
 
 
 @triton.jit
-def _rdma_wait_all(rdma_ctx, signal_base, BACKEND: tl.constexpr):
+def _rdma_wait_all(rdma_ctx, signal_base, reach, BACKEND: tl.constexpr):
     """Program ``src``: wait for signal ``src`` to reach its baseline + 1 (absolute target)."""
     src = tl.program_id(0)
-    rdma.wait_signal(rdma_ctx, 0, src, tl.load(signal_base + src) + 1, BACKEND)
+    if tl.load(reach + src) != 0:
+        rdma.wait_signal(rdma_ctx, 0, src, tl.load(signal_base + src) + 1, BACKEND)
 
 
 def test_rdma_put_signal_reaches_every_peer(rdma_ctx):
     """iris.rdma.device put_signal/wait_signal with heap pointers, to every
-    rank including itself, over the backend's transport."""
+    rank the backend reaches (``rdma_reachable``) including itself, over the
+    backend's transport."""
     ctx = rdma_ctx
     if not ctx.rdma.gin_available:
         pytest.skip("no GIN backend (no RDMA NIC?); every peer is load/store reachable")
@@ -350,12 +443,14 @@ def test_rdma_put_signal_reaches_every_peer(rdma_ctx):
         rctx = ctx.rdma.device_context(dc)
         base = ctx.rdma.read_signals(dc)
         ctx.barrier()
+        reach_list = ctx.rdma.rdma_reachable
+        reach = torch.tensor(reach_list, dtype=torch.int32, device=send.device)
         kw = dict(BACKEND=ctx.rdma.BACKEND_ID, num_warps=4, extern_libs=ctx.rdma.extern_libs())
-        _rdma_put_to_all[(ws,)](send, recv, me, ctx.get_heap_bases(), rctx, BLOCK=BLOCK, **kw)
-        _rdma_wait_all[(ws,)](rctx, base, **kw)
+        _rdma_put_to_all[(ws,)](send, recv, me, ctx.get_heap_bases(), rctx, reach, BLOCK=BLOCK, **kw)
+        _rdma_wait_all[(ws,)](rctx, base, reach, **kw)
         torch.cuda.synchronize()
         expect = (torch.arange(ws, device=recv.device, dtype=torch.int32) * 1000 + me)[:, None]
-        bad = (recv != expect).any(dim=1).nonzero().flatten().tolist()
+        bad = [r for r in (recv != expect).any(dim=1).nonzero().flatten().tolist() if reach_list[r]]
         assert not bad, f"wrong blocks from ranks {bad}"
         ctx.barrier()
     finally:

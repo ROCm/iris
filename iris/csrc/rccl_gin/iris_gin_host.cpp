@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <type_traits>
 
 #include "nccl.h"
 #include "nccl_device.h"
@@ -28,6 +29,24 @@ struct DevCommHandle {
   ncclDevComm host;  // the copy RCCL filled in; needed again by ncclDevCommDestroy
   void* device;      // the same bytes in device memory, passed to kernels by address
 };
+
+// Whether ncclCommProperties has railedGinType: the GIN backend when GIN is
+// connected only along rails (NIC k to NIC k). Detected rather than keyed on a
+// version, like the device helpers' feature checks.
+template <typename P, typename = void>
+struct HasRailedGinType : std::false_type {};
+template <typename P>
+struct HasRailedGinType<P, std::void_t<decltype(std::declval<P&>().railedGinType)>> : std::true_type {};
+
+template <typename P>
+int railed_gin_type_of(P const& props) {
+  if constexpr (HasRailedGinType<P>::value) {
+    return static_cast<int>(props.railedGinType);
+  } else {
+    (void)props;
+    return 0;
+  }
+}
 
 }  // namespace
 
@@ -67,14 +86,18 @@ int iris_gin_comm_destroy(void* comm) {
   return ncclCommDestroy(c);
 }
 
-// device_api, gin_type, n_lsa_teams: what the communicator can do. gin_type is
-// ncclGinType_t (0 = none, 2 = IB proxy, ...).
-int iris_gin_comm_query(void* comm, int* device_api, int* gin_type, int* n_lsa_teams) {
+// device_api, gin_type, railed_gin_type, n_lsa_teams: what the communicator can
+// do. The GIN types are ncclGinType_t (0 = none, 2 = IB proxy, ...). gin_type is
+// the backend when GIN reaches every rank; RCCL reports it as none when GIN is
+// connected only along rails (with NCCL_CROSS_NIC=0, as rail-only fabrics
+// need), and railed_gin_type is the backend then. 0 if this RCCL predates it.
+int iris_gin_comm_query(void* comm, int* device_api, int* gin_type, int* railed_gin_type, int* n_lsa_teams) {
   ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
   ncclResult_t r = ncclCommQueryProperties(static_cast<ncclComm_t>(comm), &props);
   if (r != ncclSuccess) return r;
   *device_api = props.deviceApiSupport ? 1 : 0;
   *gin_type = static_cast<int>(props.ginType);
+  *railed_gin_type = railed_gin_type_of(props);
   *n_lsa_teams = props.nLsaTeams;
   return ncclSuccess;
 }
@@ -102,13 +125,14 @@ int iris_gin_window_free(void* comm, void* ptr, void* win) {
   return ncclMemFree(ptr);
 }
 
-// Collective. Creates a device communicator with full GIN connectivity (if
-// context_count > 0) and
-// `signal_count` signals, and copies it to device memory. *out_device is what
-// kernels receive; *out_handle is what iris_gin_devcomm_destroy takes back.
-int iris_gin_devcomm_create(void* comm, int context_count, int signal_count, int counter_count, void** out_handle,
-                            void** out_device, int* out_context_count, int* out_rank, int* out_nranks,
-                            int* out_lsa_rank, int* out_lsa_size) {
+// Collective. Creates a device communicator with `signal_count` signals and,
+// if context_count > 0, GIN connected to every rank (rail == 0) or only to the
+// ranks on this rank's rail (rail != 0), and copies it to device memory.
+// *out_device is what kernels receive; *out_handle is what
+// iris_gin_devcomm_destroy takes back.
+int iris_gin_devcomm_create(void* comm, int rail, int context_count, int signal_count, int counter_count,
+                            void** out_handle, void** out_device, int* out_context_count, int* out_rank,
+                            int* out_nranks, int* out_lsa_rank, int* out_lsa_size) {
   DevCommHandle* h = new (std::nothrow) DevCommHandle{};
   if (h == nullptr) return ncclSystemError;
   h->comm = static_cast<ncclComm_t>(comm);
@@ -117,7 +141,7 @@ int iris_gin_devcomm_create(void* comm, int context_count, int signal_count, int
   // context_count == 0 asks for a device comm without GIN, e.g. to read the LSA
   // team geometry. It must also leave the connection type at its NONE default:
   // RCCL 2.30.4 corrupts the heap given FULL connectivity with zero contexts.
-  if (context_count > 0) reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+  if (context_count > 0) reqs.ginConnectionType = rail ? NCCL_GIN_CONNECTION_RAIL : NCCL_GIN_CONNECTION_FULL;
   reqs.ginContextCount = context_count;
   reqs.ginSignalCount = signal_count;
   reqs.ginCounterCount = counter_count;

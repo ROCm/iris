@@ -118,6 +118,18 @@ backend cannot disagree about which peers are addressable. RCCL builds its load/
 torchrun does by default. With interleaved ranks, RCCL shrinks the team, and
 peers it could have mapped fall back to GIN: correct, but slower.
 
+**Rail-only fabrics.** Where NIC k of a node reaches only NIC k of the other
+nodes, GIN cannot connect every pair of ranks: run with `NCCL_CROSS_NIC=0`, and
+RCCL connects it along rails only, so a rank reaches the ranks with the same
+load/store rank on other nodes. The backend says which peers it reaches in
+`rdma_reachable` (the provider: `gin_connection == "rail"` and
+`gin_reachable(rank)`). A peer that is neither `direct` nor reachable has to be
+reached through a same-node peer that is: wide EP copies such a slot by
+`iris.store` into a staging slot on the same-node rank on the destination's
+rail, which puts it on with the original sender's signal, so the receiver is
+unchanged. `IRIS_RCCL_GIN_CONNECTION=rail` selects rail connectivity on a
+full-mesh fabric too, to test that path.
+
 ## Memory ordering
 
 **Remote visibility is the signal's job.** `put_signal` adds to a signal on the
@@ -181,6 +193,13 @@ send slots after every destination has replied to the previous round.
   slower (ROCm/rocm-systems#15494).
 - With a separately built RCCL, exactly one RCCL in the process: replace the
   library torch loads rather than preloading a second one.
+- On a rail-only fabric, `NCCL_CROSS_NIC=0` (see Routing). Without it, RCCL's
+  GIN and RMA connections cross rails once cuMem is on, and the first transfer
+  over one fails with `local access violation`, even in plain collectives.
+- RDMA atomics into GPU memory. Every GIN signal is an RDMA fetch-and-add on a
+  signal word in GPU memory. A platform where the NIC can write GPU memory but
+  not complete atomics on it (seen with a NIC virtual function passed into a
+  VM) fails every signalled put with `transport retry counter exceeded`.
 - Enough open files for RCCL's cuMem sharing. The provider raises the soft
   limit itself, and raises `RcclGinUnavailable` on every rank together if the
   hard limit is too low.
