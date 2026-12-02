@@ -57,4 +57,6 @@ jobs:
           persist-credentials: false
 
       - name: Run on 2 nodes
-        run: bash .github/scripts/cluster/launch.sh 2 0:45:00 bash .github/scripts/run_multinode_tests.sh
+        # exec: a cancelled workflow signals this step's shell, which must be
+        # launch.sh itself for it to cancel its Slurm job.
+        run: exec bash .github/scripts/cluster/launch.sh 2 0:45:00 bash .github/scripts/run_multinode_tests.sh
