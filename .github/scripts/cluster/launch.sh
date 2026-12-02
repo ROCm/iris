@@ -76,15 +76,32 @@ if [ -n "${IRIS_CLUSTER_PARTITION:-}" ]; then
     args+=(-p "$IRIS_CLUSTER_PARTITION")
 fi
 
-JOB=""
+JOB="" TAILER=""
 cancel() {
     if [ -n "$JOB" ]; then
         echo "[launch] cancelling job $JOB"
         scancel "$JOB" || true
     fi
+    [ -n "$TAILER" ] && kill "$TAILER" 2>/dev/null
     exit 143
 }
 trap cancel TERM INT
+
+# nap <seconds>: a sleep a signal interrupts. bash runs a trap only once the
+# foreground command returns, and a cancelled workflow is killed outright a few
+# seconds after it is signalled, so a plain `sleep 20` could outlast that grace
+# period and leave the job running.
+nap() {
+    sleep "$1" &
+    wait $!
+}
+
+# The job also watches a heartbeat file this script touches on every poll
+# (job.sh): if this script dies without cancelling it -- killed outright, or
+# the runner's host goes away -- the job cancels itself.
+heartbeat() {
+    touch "$IRIS_CLUSTER_RESULTS/heartbeat" 2>/dev/null || true
+}
 
 # job_state <id>: the job's state from the accounting record; failing that,
 # from the queue (where a finished job no longer appears); or empty.
@@ -118,6 +135,7 @@ run_job() {
     local log tailer state
     export IRIS_CLUSTER_RESULTS
     IRIS_CLUSTER_RESULTS=$(mktemp -d "$LOGS/results.XXXXXX")
+    heartbeat
     local exclude=()
     if [ -n "$EXCLUDE" ]; then
         exclude=(-x "$EXCLUDE")
@@ -130,8 +148,10 @@ run_job() {
     touch "$log"
     tail -n +1 -F "$log" 2>/dev/null &
     tailer=$!
+    TAILER=$tailer
     local unknown=0 placed="" detail reason bad_nodes=""
     while :; do
+        heartbeat
         state=$(job_state "$JOB")
         case "$state" in
             PENDING)
@@ -149,9 +169,9 @@ run_job() {
                     state=LAUNCH_FAILED
                     break
                 fi
-                sleep 20
+                nap 20
                 ;;
-            RUNNING|CONFIGURING|COMPLETING|SUSPENDED|REQUEUED) unknown=0; sleep 20 ;;
+            RUNNING|CONFIGURING|COMPLETING|SUSPENDED|REQUEUED) unknown=0; nap 20 ;;
             "")
                 # Neither accounting nor the queue knows the job: give a
                 # just-submitted job a few minutes to appear, then give up
@@ -162,12 +182,12 @@ run_job() {
                     echo "[launch] job $JOB is in neither sacct nor squeue; giving up on it"
                     break
                 fi
-                sleep 20
+                nap 20
                 ;;
             *) break ;;
         esac
     done
-    sleep 5  # let the last lines reach the log
+    nap 5  # let the last lines reach the log
     kill "$tailer" 2>/dev/null || true
     local n rc busy=0 failed=0 result=0
     if [ "$state" = LAUNCH_FAILED ]; then

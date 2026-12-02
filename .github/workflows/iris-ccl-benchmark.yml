@@ -92,7 +92,9 @@ jobs:
             exit 1
           fi
           rm -rf ccl_results
-          bash .github/scripts/cluster/launch.sh 1 "$JOB_TIME" \
+          # exec: a cancelled workflow signals this step's shell, which must be
+          # launch.sh itself for it to cancel its Slurm job.
+          exec bash .github/scripts/cluster/launch.sh 1 "$JOB_TIME" \
             bash .github/scripts/run_ccl_benchmark.sh "$NUM_RANKS" "$DTYPES" "$M_VALUES" "$N_VALUES" "$N_REPEAT"
 
       - name: Publish the comparison table

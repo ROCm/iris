@@ -8,6 +8,26 @@
 cd "${IRIS_CLUSTER_CHECKOUT:?set by launch.sh}" || exit 1
 RESULTS=${IRIS_CLUSTER_RESULTS:?set by launch.sh}
 
+# launch.sh cancels this job when its workflow is cancelled, but only if it is
+# still alive to do so. It touches $RESULTS/heartbeat every ~20 s while it waits;
+# if that stops for IRIS_CLUSTER_HEARTBEAT_LIMIT seconds (default 300, well past
+# shared-filesystem attribute caching), nobody is waiting for this job: cancel it
+# rather than hold the nodes until the time limit.
+watchdog() {
+    local limit=${IRIS_CLUSTER_HEARTBEAT_LIMIT:-300} age
+    while sleep 30; do
+        age=$(( $(date +%s) - $(stat -c %Y "$RESULTS/heartbeat" 2>/dev/null || echo 0) ))
+        if [ "$age" -gt "$limit" ]; then
+            echo "[job] no heartbeat from launch.sh for ${age}s; cancelling job ${SLURM_JOB_ID:?}"
+            scancel "$SLURM_JOB_ID"
+            return
+        fi
+    done
+}
+watchdog &
+WATCHDOG=$!
+trap 'kill "$WATCHDOG" 2>/dev/null' EXIT
+
 # First, every node checks that its GPUs are free; if one is busy, stop here
 # rather than leave the other nodes waiting for it. launch.sh reads which.
 srun --ntasks-per-node=1 --label bash .github/scripts/cluster/node.sh --preflight

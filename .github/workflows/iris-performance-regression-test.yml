@@ -34,4 +34,6 @@ jobs:
       # each must validate and reach its TFLOPs threshold.
       - name: Run benchmarks
         run: |
-          bash .github/scripts/cluster/launch.sh 1 1:00:00 bash .github/scripts/run_perf_suite.sh
+          # exec: a cancelled workflow signals this step's shell, which must be
+          # launch.sh itself for it to cancel its Slurm job.
+          exec bash .github/scripts/cluster/launch.sh 1 1:00:00 bash .github/scripts/run_perf_suite.sh
