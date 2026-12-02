@@ -26,7 +26,10 @@
 #   IRIS_CLUSTER_CACHE      shared dir for the saved image (see node.sh)
 #   IRIS_CLUSTER_ENV        the site's RCCL settings, as space-separated
 #                           KEY=VALUE pairs (NCCL_*/RCCL_* only), e.g. which NICs
-#                           and RoCE GID index to use. They reach the command.
+#                           and RoCE GID index to use, plus what its RDMA can do
+#                           (IRIS_WIDE_EP_*, IRIS_RCCL_GIN_*, e.g.
+#                           IRIS_WIDE_EP_COMPLETION=flags where the NIC cannot
+#                           complete atomics on GPU memory). They reach the command.
 #
 # If the image is not saved yet, it has to be built first (the build compiles
 # Triton). A 1-node job builds it in place, then runs the command on the same
@@ -56,8 +59,8 @@ export IRIS_CLUSTER_CHECKOUT=$PWD
 # which must not expand against files in the checkout.
 read -r -a env_pairs <<< "${IRIS_CLUSTER_ENV:-}"
 for kv in "${env_pairs[@]}"; do
-    if [[ ! "$kv" =~ ^(NCCL|RCCL)_[A-Z0-9_]+=[^[:space:]]*$ ]]; then
-        echo "[launch] IRIS_CLUSTER_ENV: '$kv' is not an NCCL_*/RCCL_* KEY=VALUE pair" >&2
+    if [[ ! "$kv" =~ ^((NCCL|RCCL)_|IRIS_(WIDE_EP|RCCL_GIN)_)[A-Z0-9_]+=[^[:space:]]*$ ]]; then
+        echo "[launch] IRIS_CLUSTER_ENV: '$kv' is not an NCCL_*/RCCL_*/IRIS_WIDE_EP_*/IRIS_RCCL_GIN_* KEY=VALUE pair" >&2
         exit 1
     fi
     export "${kv?}"
