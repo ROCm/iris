@@ -136,12 +136,14 @@ if [ -n "$IONIC" ]; then
 fi
 
 # RCCL settings given to the job (IRIS_CLUSTER_ENV in launch.sh, e.g.
-# NCCL_IB_HCA, NCCL_IB_GID_INDEX, NCCL_TOPO_FILE) reach the ranks. A topology
+# NCCL_IB_HCA, NCCL_IB_GID_INDEX, NCCL_TOPO_FILE), and the Iris settings that
+# describe what the site's RDMA can do (IRIS_WIDE_EP_*, IRIS_RCCL_GIN_*), reach
+# the ranks. A topology
 # file named by NCCL_TOPO_FILE is a host file, so it is mounted in too.
 nccl_env=()
 while IFS= read -r var; do
     nccl_env+=(-e "$var")
-done < <(env | grep -E '^(NCCL|RCCL)_[A-Z0-9_]+=' | cut -d= -f1)
+done < <(env | grep -E '^((NCCL|RCCL)_|IRIS_(WIDE_EP|RCCL_GIN)_)[A-Z0-9_]+=' | cut -d= -f1)
 if [ -n "${NCCL_TOPO_FILE:-}" ]; then
     if [ ! -f "$NCCL_TOPO_FILE" ]; then
         log "NCCL_TOPO_FILE=$NCCL_TOPO_FILE does not exist on this node"
