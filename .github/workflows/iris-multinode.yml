@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+
+name: Iris Multi-node Tests
+
+# The RDMA paths -- RCCL GIN and wide EP across nodes -- on 2 nodes x 8 GPUs
+# linked by RDMA NICs. The single-node runners have no RDMA NIC, so there these
+# tests skip (tests/unittests/test_rccl_gin_provider.py) or never run
+# (examples/35_wide_ep_rccl_gin).
+#
+# Runs on the cluster runner (see .github/scripts/cluster/launch.sh): the
+# runner's .env holds the scheduler settings and the site's RCCL/RDMA settings
+# (IRIS_CLUSTER_ENV), which .github/scripts/run_multinode_tests.sh relies on.
+# Pull requests run it only when the RDMA code or this job's files change;
+# every push to main runs it.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "iris/rdma/**"
+      - "iris/csrc/rccl_gin/**"
+      - "iris/experimental/rccl_gin.py"
+      - "iris/experimental/wide_ep.py"
+      - "tests/unittests/test_rccl_gin_provider.py"
+      - "tests/run_tests_distributed.py"
+      - "examples/35_wide_ep_rccl_gin/**"
+      - "apptainer/iris.def"
+      - "docker/Dockerfile.cluster"
+      - ".github/scripts/install_rocshmem.sh"
+      - ".github/scripts/cluster/**"
+      - ".github/scripts/run_multinode_tests.sh"
+      - ".github/workflows/iris-multinode.yml"
+  workflow_dispatch:
+
+# A newer push to the same PR replaces its queued or running predecessor.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  multinode:
+    name: RCCL GIN + wide EP (2 nodes x 8 GPUs)
+    runs-on: [self-hosted, mi355x-slurm]
+    # Includes waiting for 2 nodes, and building the image if it is new.
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run on 2 nodes
+        run: bash .github/scripts/cluster/launch.sh 2 0:45:00 bash .github/scripts/run_multinode_tests.sh
