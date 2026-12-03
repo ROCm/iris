@@ -83,21 +83,44 @@ the Iris heap.
   map: the node, or the fabric domain on rack-scale systems. All other peers are
   `direct=False` with a base of 0: never translate against them.
 - **Device communicator.** `RcclGinProvider.device_comm(signal_count)` creates
-  a RCCL device communicator with full GIN connectivity. Its `ptr` is the
+  a RCCL device communicator with GIN connected to every rank, or along rails
+  only (see Routing). Its `ptr` is the
   kernel argument the GIN functions take. Signals are per-source counters on
   the receiving rank, and they only count up.
 - **Device functions.** `put`, `put_signal`, `flush`, `flush_timeout`,
   `read_signal` and `wait_signal` are RCCL's GIN device templates, compiled to
-  bitcode by `iris/csrc/rccl_gin/build.sh` and linked into the Triton kernel.
-  Iris builds them on first use, against the RCCL found in `RCCL_HOME`, the
-  pip-installed ROCm, or `ROCM_PATH`, and caches the result in
-  `IRIS_RCCL_GIN_CACHE` (default `~/.cache/iris/rccl_gin`) per RCCL, GPU
-  architecture and source version; `IRIS_RCCL_GIN_BUILD` names a prebuilt
-  shim instead. It is not built at `pip install` time because it must match
-  the RCCL that runs, usually the one torch loads. Launch
+  bitcode by `iris/csrc/rccl_gin/build.sh` and linked into the Triton kernel
+  (see Building the shim below). Launch
   such kernels with `extern_libs=rccl_gin.extern_libs()`. Every one of them is
   a program-wide operation: all threads of the program must reach it, in
   program-uniform control flow.
+
+### Building the shim
+
+Iris builds the shim (device bitcode and host helper) on first use, against
+`RCCL_HOME` if set, else the pip-installed ROCm (`rocm-sdk path --root`), else
+`ROCM_PATH`, and caches it in `IRIS_RCCL_GIN_CACHE` if set, else the first usable of
+`$XDG_CACHE_HOME/iris/rccl_gin` and `~/.cache/iris/rccl_gin`, else a per-user
+directory under the temp dir (compute nodes may have no home, or a read-only or
+full one), keyed by RCCL, GPU architecture and source version. Point `RCCL_HOME` at a separately built RCCL when
+that is the one that runs. To build by hand instead, and use it through
+`IRIS_RCCL_GIN_BUILD`:
+
+```bash
+RCCL_HOME=/path/to/rccl-install ARCH=gfx950 OUT=/path/to/out iris/csrc/rccl_gin/build.sh
+```
+
+The device bitcode is built with RCCL's fallback descriptor stores and a fence
+after each put by default (`STORE_B128=fallback`, `-DDWORDX4_INTRINSICS_FORCE_OFF`):
+Triton's upstream LLVM aborts with `Unknown type!` on the 128-bit store that
+RCCL releases before ROCm/rocm-systems#15594 use instead (see Memory ordering
+for the fence). With a RCCL that has #15594 and Triton 3.8 or newer,
+`IRIS_RCCL_GIN_STORE_B128=native` (or `STORE_B128=native` for build.sh) uses
+RCCL's own stores and no fence: same speed, and the path RCCL itself is tested
+on. Iris CI pins Triton 3.7, so the fallback stays the default.
+
+It is not built at `pip install` time because it must match the RCCL that runs,
+usually the one torch loads.
 
 ## Routing
 
@@ -180,36 +203,80 @@ send slots after every destination has replied to the previous round.
 
 ## Requirements
 
-- ROCm with HIP 7.12 or newer. RCCL compiles out the cuMem support that GIN
-  needs below that.
-- An RCCL with the GIN device API that delivers. The RCCL 2.30.7 bundled with
-  ROCm 10.1 does, as does RCCL develop 2.32. The RCCL 2.30.4 bundled with
-  ROCm 10.0 accepts puts but does not deliver them.
-- `NCCL_GIN_TYPE=2` (IB proxy) `NCCL_CUMEM_ENABLE=1 NCCL_DMABUF_ENABLE=1`, RDMA NICs
-  visible to the process, and RDMA userspace (`libibverbs` and the NIC's
-  provider), which ROCm 10.1 images do not include.
-  `NCCL_CUMEM_ENABLE=1` applies to every RCCL communicator in the process:
-  with RCCL 2.30.7 it makes some all-to-all and all-gather sizes several times
-  slower (ROCm/rocm-systems#15494).
-- With a separately built RCCL, exactly one RCCL in the process: replace the
-  library torch loads rather than preloading a second one.
-- On a rail-only fabric, `NCCL_CROSS_NIC=0` (see Routing). Without it, RCCL's
-  GIN and RMA connections cross rails once cuMem is on, and the first transfer
-  over one fails with `local access violation`, even in plain collectives.
-- RDMA atomics into GPU memory, for signals. Every GIN signal is an RDMA
-  fetch-and-add on a signal word in GPU memory. A platform where the NIC can
-  write GPU memory but not complete atomics on it (seen with a NIC virtual
-  function passed into a VM) fails every signalled put with `transport retry
-  counter exceeded`. Wide EP can complete without signals there:
-  `completion="flags"` (or `IRIS_WIDE_EP_COMPLETION=flags`) follows each
-  remote slot with a `put_value` of the round number into the sender's flag on
-  the receiver, plain writes only. The flag must land after the slot, so RCCL
-  must register memory without PCIe relaxed ordering:
-  `NCCL_IB_PCI_RELAXED_ORDERING=0` (checked by the backend's
-  `flag_completion_problem()`).
-- Enough open files for RCCL's cuMem sharing. The provider raises the soft
-  limit itself, and raises `RcclGinUnavailable` on every rank together if the
-  hard limit is too low.
+Each of these was a separate failure on the way to a working run, and none of
+the error messages names the cause:
+
+- **ROCm with HIP 7.12 or newer; ROCm 10.1 is the simplest.** RCCL compiles
+  out cuMem (VMM) support below HIP 7.12, and GIN and the device API need it.
+  Built against ROCm 7.2, RCCL logs `cuMem VMM APIs are unavailable in this
+  build` and then reports no device API support.
+- **An RCCL whose GIN delivers.** The RCCL 2.30.7 bundled with ROCm 10.1 does,
+  and needs no rebuild. The RCCL 2.30.4 bundled with ROCm 10.0 does not: its
+  GIN proxy accepts puts, but nothing is ever delivered and `flush` hangs. RCCL
+  develop (2.32.3, from `ROCm/rocm-systems`) delivers too. Two limits of
+  2.30.x: `flush_timeout` waits without bound, because it has no timed flush;
+  and it corrupts its heap creating a device comm with zero GIN contexts
+  (ROCm/rocm-systems#14178, fixed in later RCCL), which the provider never
+  does.
+- **RDMA userspace in the container.** ROCm 10.1 images carry no
+  `libibverbs`, and without it RCCL reports GIN unavailable without saying
+  why. Install `libibverbs1` and `ibverbs-providers`, and make the NIC
+  vendor's provider library visible: for AMD Pensando Pollara NICs that is
+  `libionic`, from the host's driver install, bind-mounted in.
+- **The GIN IB-proxy backend:** `NCCL_GIN_TYPE=2 NCCL_CUMEM_ENABLE=1
+  NCCL_DMABUF_ENABLE=1`, and an RDMA NIC visible in the container.
+  `NCCL_CUMEM_ENABLE=1` changes every RCCL communicator in the process, torch's
+  included: with RCCL 2.30.7, all-to-all becomes 4.6-5.7x slower on 8 GPUs, and
+  all-gather 6.4x at 32 MiB per rank (ROCm/rocm-systems#15494). That is why CI
+  sets it only for the provider's test file.
+- **On a rail-only fabric, `NCCL_CROSS_NIC=0`.** Where NIC k of a node reaches
+  only NIC k of the others, RCCL's default still connects GIN between every
+  pair of ranks, and the first put across rails fails with `local access
+  violation work queue error`. With `NCCL_CROSS_NIC=0`, RCCL connects GIN along
+  rails only: each rank reaches the ranks with the same load/store rank on
+  other nodes. The provider detects this (`gin_connection == "rail"`,
+  `gin_reachable`, and `rdma_reachable` on the backend); `examples/35_wide_ep_rccl_gin/gin_smoke.py` then
+  exercises only those peers, and `WideEPBuffer` sends to a rank on another
+  rail in two hops: by `iris.store` to the same-node rank on the destination's
+  rail, which puts it on. `IRIS_RCCL_GIN_CONNECTION=rail` makes Iris use rail
+  connectivity where RCCL connected GIN to every rank, to test that path on a
+  full-mesh fabric (on a rail-only fabric it is no substitute for
+  `NCCL_CROSS_NIC=0`: RCCL would still open the cross-rail connections);
+  `=full` refuses to fall back to rails.
+- **Where the NIC cannot complete RDMA atomics on GPU memory, flags instead of
+  signals.** A GIN signal is an RDMA fetch-and-add on GPU memory; on a NIC
+  virtual function passed into a VM we saw it fail every time (`transport
+  retry counter exceeded`, even for a put to the same rank) while RDMA writes
+  into GPU memory worked. Run there with `IRIS_WIDE_EP_COMPLETION=flags` and
+  `NCCL_IB_PCI_RELAXED_ORDERING=0`: each remote slot is then followed by a plain
+  write of the round number into the sender's flag on the receiver.
+  `examples/35_wide_ep_rccl_gin/gin_smoke.py` tests signals, so it fails on
+  such a platform; the unit tests skip their signal tests under
+  `IRIS_WIDE_EP_COMPLETION=flags`.
+- **With a separately built RCCL, exactly one RCCL in the process: replace
+  the bundled one, don't add another.** torch's ROCm wheels load their bundled
+  `librccl` by full path, so `LD_PRELOAD` loads a second copy rather than
+  replacing it. Two RCCLs in one process abort with `double free or
+  corruption` at exit; even a bare `import torch` does it. In a container,
+  bind-mount the GIN build over the bundled file:
+  `-v <rccl>/lib/librccl.so.1.0:/opt/venv/lib/python3.12/site-packages/_rocm_sdk_libraries/lib/librccl.so.1:ro`.
+  With ROCm 10.1's own RCCL there is only one, so this does not apply.
+- **Enough open files.** With cuMem, RCCL shares each mapped peer buffer as a
+  file descriptor, separately for every communicator in the process, and
+  torch's own process group counts as one. At 8 ranks per node that exceeds
+  the 1024 soft limit containers start with, and window registration fails
+  with only `unhandled system error`; with `NCCL_DEBUG=WARN` it shows up as
+  `UDS: Socket creation error : Too many open files`.
+  `RcclGinProvider` raises the soft limit itself, up to the hard limit. If any
+  rank's hard limit is below 65536, every rank raises `RcclGinUnavailable`
+  together, before any RCCL collective, rather than some failing and the rest
+  hanging. Start the container with `--ulimit nofile=65536:65536` or higher,
+  or for a small job known to fit, lower the bar with
+  `IRIS_RCCL_GIN_MIN_OPEN_FILES`.
+- **With a separately built RCCL on a TheRock-style image, put torch's
+  `_rocm_sdk_core/lib` first on `LD_LIBRARY_PATH`.** Otherwise the new librccl
+  pulls in the second HIP/comgr copy from `_rocm_sdk_devel`. Two LLVMs in one
+  process then abort with `Option ... registered more than once`.
 
 **GIN backends.** RCCL reports the one it brought up as `gin_type_name`:
 `proxy` (`NCCL_GIN_TYPE=2`), `rocshmem_gda` (6, GPU-initiated; needs RCCL built
@@ -224,6 +291,4 @@ provider still works when every rank is in RCCL's load/store team. Then every
 peer is `direct`, `gin_available` is False, and wide EP runs on Iris stores and
 flags alone. Ranks outside the team need GIN.
 
-Missing prerequisites raise `RcclGinUnavailable`; nothing else does. The
-example README explains how each requirement was found and what it looks like
-when unmet.
+Missing prerequisites raise `RcclGinUnavailable`; nothing else does.

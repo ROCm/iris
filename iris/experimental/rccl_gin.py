@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import functools
 import hashlib
 import logging
 import os
@@ -177,8 +178,48 @@ _SRC_DIR = Path(__file__).resolve().parents[1] / "csrc" / "rccl_gin"
 _SOURCES = ("build.sh", "iris_gin_device.hip", "iris_gin_host.cpp")
 
 
+def _usable_dir(path: Path) -> bool:
+    """Whether ``path`` exists or can be made, and takes a new file. Creating
+    one catches read-only mounts and inode quotas, which os.access does not; a
+    byte quota that runs out only mid-build still fails that build."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        fd, probe = tempfile.mkstemp(dir=path, prefix=".probe.")
+        os.close(fd)
+        os.unlink(probe)
+        return True
+    except OSError:
+        return False
+
+
+@functools.lru_cache(maxsize=None)
 def _cache_root() -> Path:
-    return Path(os.environ.get("IRIS_RCCL_GIN_CACHE", Path.home() / ".cache" / "iris" / "rccl_gin"))
+    """Where the shim is built and its bitcode copied for Triton. Memoized, so
+    the build and the loader always agree within a process.
+
+    IRIS_RCCL_GIN_CACHE if set, used as given. Otherwise the first usable of
+    $XDG_CACHE_HOME/iris/rccl_gin and ~/.cache/iris/rccl_gin, and failing both
+    a per-user directory under the temp dir: compute nodes may have no $HOME at
+    all (Path.home() then raises), or a read-only or full one, and rebuilding
+    there beats failing the build.
+    """
+    explicit = os.environ.get("IRIS_RCCL_GIN_CACHE")
+    if explicit:
+        return Path(explicit)
+    candidates = []
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        candidates.append(Path(xdg) / "iris" / "rccl_gin")
+    try:
+        candidates.append(Path.home() / ".cache" / "iris" / "rccl_gin")
+    except (RuntimeError, KeyError):  # no $HOME and no passwd entry
+        pass
+    for path in candidates:
+        if _usable_dir(path):
+            return path
+    fallback = Path(tempfile.gettempdir()) / f"iris-rccl_gin-{os.getuid()}"
+    _log.info("rccl_gin: no usable cache under $XDG_CACHE_HOME or ~/.cache; building in %s", fallback)
+    return fallback
 
 
 def _has_gin_headers(root: str | os.PathLike | None) -> bool:
@@ -319,7 +360,7 @@ def _bitcode_path() -> str:
             raise RcclGinUnavailable(f"{src} not found; IRIS_RCCL_GIN_BUILD must hold a build for {_arch()}")
         sha_file = src.with_name(src.name + ".sha")
         sha = sha_file.read_text().strip() if sha_file.exists() else str(int(src.stat().st_mtime))
-        cache = Path(os.environ.get("IRIS_RCCL_GIN_CACHE", Path.home() / ".cache" / "iris" / "rccl_gin")) / sha
+        cache = _cache_root() / sha
         dst = cache / src.name
         if not dst.exists():
             cache.mkdir(parents=True, exist_ok=True)

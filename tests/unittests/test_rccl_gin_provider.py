@@ -206,6 +206,57 @@ def test_plan_window_forwarding_needs_whole_teams():
         _plan_window(12, 2048, 64, 8, forward_lsa_size=8)
 
 
+# ── shim cache location: pure, no device ─────────────────────────────────────
+
+
+@pytest.fixture
+def cache_env(monkeypatch, tmp_path):
+    """A clean slate for _cache_root: no override, no XDG, memo cleared."""
+    for var in ("IRIS_RCCL_GIN_CACHE", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(rccl_gin.tempfile, "tempdir", str(tmp_path / "tmp"))
+    rccl_gin._cache_root.cache_clear()
+    yield tmp_path
+    rccl_gin._cache_root.cache_clear()
+
+
+def test_cache_root_explicit_wins(cache_env, monkeypatch):
+    monkeypatch.setenv("IRIS_RCCL_GIN_CACHE", str(cache_env / "explicit"))
+    monkeypatch.setattr(rccl_gin.Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("no home"))))
+    assert rccl_gin._cache_root() == cache_env / "explicit"  # no $HOME needed
+
+
+def test_cache_root_prefers_xdg(cache_env, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_env / "xdg"))
+    assert rccl_gin._cache_root() == cache_env / "xdg" / "iris" / "rccl_gin"
+
+
+def test_cache_root_home_when_usable(cache_env, monkeypatch):
+    monkeypatch.setattr(rccl_gin.Path, "home", classmethod(lambda cls: cache_env / "home"))
+    assert rccl_gin._cache_root() == cache_env / "home" / ".cache" / "iris" / "rccl_gin"
+
+
+def test_cache_root_no_home_falls_back_to_tmp(cache_env, monkeypatch):
+    monkeypatch.setattr(rccl_gin.Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("no home"))))
+    root = rccl_gin._cache_root()
+    assert root == cache_env / "tmp" / f"iris-rccl_gin-{os.getuid()}"
+
+
+def test_cache_root_unusable_home_falls_back_to_tmp(cache_env, monkeypatch):
+    home = cache_env / "ro-home"
+    home.mkdir()
+    monkeypatch.setattr(rccl_gin.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(rccl_gin, "_usable_dir", lambda path: not str(path).startswith(str(home)))
+    assert rccl_gin._cache_root().parent == cache_env / "tmp"
+
+
+def test_cache_root_is_memoized(cache_env, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_env / "first"))
+    first = rccl_gin._cache_root()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_env / "second"))
+    assert rccl_gin._cache_root() == first, "the build and the loader must see the same root"
+
+
 # ── GIN connection choice: pure, no device ───────────────────────────────────
 
 PROXY = 2
