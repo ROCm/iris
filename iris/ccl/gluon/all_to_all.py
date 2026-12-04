@@ -100,8 +100,8 @@ def persistent_all_to_all_gluon(
         rn = gl.max_contiguous(gl.multiple_of(rn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
         # Pre-compute base offsets - maximize VGPR usage by keeping all offsets in registers
-        row_offsets_m = rm * stride_in_m
-        row_offsets_out_m = rm * stride_out_m
+        row_offsets_m = rm.to(gl.int64) * stride_in_m
+        row_offsets_out_m = rm.to(gl.int64) * stride_out_m
         col_offsets_n = rn * stride_in_n
         col_offsets_out_n = rn * stride_out_n
 
@@ -111,8 +111,8 @@ def persistent_all_to_all_gluon(
             row_idx = (pid_m * BLOCK_SIZE_M + i) % M
 
             if row_idx < M:
-                row_offset_m = row_idx * stride_in_m
-                row_offset_out_m = row_idx * stride_out_m
+                row_offset_m = row_idx.to(gl.int64) * stride_in_m
+                row_offset_out_m = row_idx.to(gl.int64) * stride_out_m
                 col_mask = rn < N
 
                 # Compute offsets - compiler should see contiguous access pattern
@@ -137,8 +137,8 @@ def persistent_all_to_all_gluon(
                     row_idx = (pid_m * BLOCK_SIZE_M + i) % M
 
                     if row_idx < M:
-                        row_offset_m = row_idx * stride_in_m
-                        row_offset_out_m = row_idx * stride_out_m
+                        row_offset_m = row_idx.to(gl.int64) * stride_in_m
+                        row_offset_out_m = row_idx.to(gl.int64) * stride_out_m
                         col_mask = rn < N
 
                         # Use rank_idx for input chunk offset (based on position in group)
