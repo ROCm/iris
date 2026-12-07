@@ -223,7 +223,8 @@ def place_nop_packet(queue_ptr_u32, offset_bytes: tl.uint64, padding_bytes):
 # A `.wt` store is lowered to a volatile store, and the AMDGPU backend waits for every volatile access to complete
 # (s_waitcnt vmcnt(0)) before issuing the next one, so per-dword scalar stores serialize into one round trip to the
 # uncached ring each (~6.7 us for a 112-byte copy + atomic). submit() still waits for the packet to land before it
-# bumps the write pointer.
+# bumps the write pointer. Packet tensors are the smallest power of 2 that holds the packet (Triton tensor shapes
+# must be powers of 2); _store_packet masks off the extra elements. Dwords that are never set stay 0.
 @triton.jit
 def _packet_dword(pkt, idx, i: tl.constexpr, value):
     """Set dword ``i`` of the packet tensor ``pkt`` to ``value``."""
@@ -246,7 +247,7 @@ def place_copy_packet(queue_ptr_u32, offset_bytes: tl.uint64, size_bytes: tl.uin
     pkt = _packet_dword(pkt, idx, 0, 1)
     # offset 1: count
     pkt = _packet_dword(pkt, idx, 1, size_bytes - 1)
-    # offset 2: parameters (0)
+    # offset 2: parameters (left 0)
     # offset 3: src address 31:0
     pkt = _packet_dword(pkt, idx, 3, src_ptr_val.to(tl.uint32))
     # offset 4: src address 63:32
@@ -255,6 +256,8 @@ def place_copy_packet(queue_ptr_u32, offset_bytes: tl.uint64, size_bytes: tl.uin
     pkt = _packet_dword(pkt, idx, 5, dst_ptr_val.to(tl.uint32))
     # offset 6: dst address 63:32
     pkt = _packet_dword(pkt, idx, 6, (dst_ptr_val >> 32).to(tl.uint32))
+
+    # Write all 7 dwords with one store
     _store_packet(queue_ptr_u32, offset_bytes, pkt, idx, 7)
 
 
@@ -328,15 +331,17 @@ def place_atomic_packet(
     pkt = _packet_dword(pkt, idx, 2, (dst_ptr_val >> 32).to(tl.uint32))
     # offset 3: src data 31:0
     pkt = _packet_dword(pkt, idx, 3, src_data)
-    # offset 4: src data 63:32 (0 for 32-bit)
+    # offset 4: src data 63:32 (left 0 for 32-bit)
     if IS_64_BIT:
         pkt = _packet_dword(pkt, idx, 4, (tl.cast(src_data, tl.uint64) >> 32).to(tl.uint32))
     # offset 5: compare data 31:0
     pkt = _packet_dword(pkt, idx, 5, comp_data)
-    # offset 6: compare data 63:32 (0 for 32-bit)
+    # offset 6: compare data 63:32 (left 0 for 32-bit)
     if IS_64_BIT:
         pkt = _packet_dword(pkt, idx, 6, comp_data >> 32)
-    # offset 7: loop timer + loop interval (0)
+    # offset 7: loop timer + loop interval (left 0)
+
+    # Write all 8 dwords with one store
     _store_packet(queue_ptr_u32, offset_bytes, pkt, idx, 8)
 
 
@@ -387,6 +392,8 @@ def place_poll_regmem_packet(
     pkt = _packet_dword(pkt, idx, 3, tl.cast(expected_value, tl.uint32))
     pkt = _packet_dword(pkt, idx, 4, 0xFFFFFFFF)
     pkt = _packet_dword(pkt, idx, 5, dw5)
+
+    # Write all 6 dwords with one store
     _store_packet(queue_ptr_u32, offset_bytes, pkt, idx, 6)
 
 
@@ -441,12 +448,12 @@ def place_sub_window_copy_packet(
     # DW 4: Source Y offset (rows)
     pkt = _packet_dword(pkt, idx, 4, src_y)
 
-    # DW 5: Source Z offset (0 for 2D)
+    # DW 5: Source Z offset (left 0 for 2D)
 
     # DW 6: Source pitch (1-based, so subtract 1)
     pkt = _packet_dword(pkt, idx, 6, src_buffer_pitch - 1)
 
-    # DW 7-8: Source slice pitch (1-based, 0 means slice_pitch of 1, for 2D)
+    # DW 7-8: Source slice pitch (1-based, 0 means slice_pitch of 1; left 0 for 2D)
 
     # DW 9-10: Destination base address
     pkt = _packet_dword(pkt, idx, 9, dst_ptr_val.to(tl.uint32))
@@ -458,12 +465,12 @@ def place_sub_window_copy_packet(
     # DW 12: Destination Y offset (rows)
     pkt = _packet_dword(pkt, idx, 12, dst_y)
 
-    # DW 13: Destination Z offset (0 for 2D)
+    # DW 13: Destination Z offset (left 0 for 2D)
 
     # DW 14: Destination pitch (1-based, so subtract 1)
     pkt = _packet_dword(pkt, idx, 14, dst_buffer_pitch - 1)
 
-    # DW 15-16: Destination slice pitch (1-based, 0 means slice_pitch of 1, for 2D)
+    # DW 15-16: Destination slice pitch (1-based, 0 means slice_pitch of 1; left 0 for 2D)
 
     # DW 17: Rectangle X (width in bytes, 1-based)
     pkt = _packet_dword(pkt, idx, 17, tile_width - 1)
@@ -471,5 +478,7 @@ def place_sub_window_copy_packet(
     # DW 18: Rectangle Y (height in rows, 1-based)
     pkt = _packet_dword(pkt, idx, 18, tile_height - 1)
 
-    # DW 19: Rectangle Z (depth, 1-based, 0 for 2D means depth of 1)
+    # DW 19: Rectangle Z (depth, 1-based, 0 means depth of 1; left 0 for 2D)
+
+    # Write all 20 dwords with one store
     _store_packet(queue_ptr_u32, offset_bytes, pkt, idx, 20)

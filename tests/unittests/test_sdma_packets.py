@@ -3,6 +3,8 @@
 
 # SDMA packet emitters, checked by writing packets into an ordinary buffer (not a queue).
 
+import re
+
 import pytest
 import torch
 import triton
@@ -208,3 +210,25 @@ def test_nop_packet():
     _emit_nop[(1,)](buf, 5 * 4)
     # op 0, count = dwords - 1 at bits 29:16, then zeros
     assert _dwords(buf, 6) == [4 << 16, 0, 0, 0, 0, SENTINEL]
+
+
+# Performance guard, not a correctness check: each packet must reach the ring as one store instruction. The packet
+# stores are .wt, i.e. volatile, and the AMDGPU backend waits for every volatile store to complete before issuing
+# the next one, so writing a packet dword by dword costs one uncached round trip per dword (~6.7 us for a copy +
+# atomic instead of ~0.04 us). The contents tests above would still pass with per-dword stores.
+@pytest.mark.parametrize(
+    "name, launch",
+    [
+        ("atomic", lambda buf: _emit_atomic[(1,)](buf, ADDR, 3, 5, OP=15, RETURN=True, IS_64_BIT=True)),
+        ("copy_linear", lambda buf: _emit_copy[(1,)](buf, 4096, ADDR, ADDR + 0x1000)),
+        ("poll_regmem", lambda buf: _emit_poll[(1,)](buf, ADDR, 7)),
+        ("sub_window_copy", lambda buf: _emit_sub_window[(1,)](buf, ADDR, ADDR + 0x1000, 256, 64, 1024, 2048)),
+    ],
+)
+def test_packet_is_one_store_instruction(name, launch):
+    amdgcn = launch(_buffer()).asm["amdgcn"]
+    stores = re.findall(r"^\s*((?:global|buffer|flat)_store\w*)", amdgcn, flags=re.MULTILINE)
+    assert len(stores) == 1, (
+        f"the {name} packet is written with {len(stores)} store instructions ({stores}); per-dword .wt stores "
+        "serialize on the uncached ring, build the packet with _packet_dword and write it with _store_packet"
+    )
