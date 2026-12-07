@@ -210,10 +210,12 @@ run_job() {
         case "$rc" in
             0) ;;
             busy\ *) EXCLUDE="${EXCLUDE:+$EXCLUDE,}${rc#busy }"; busy=1 ;;
+            broken\ *) EXCLUDE="${EXCLUDE:+$EXCLUDE,}${rc#broken }"; busy=1 ;;
             *) failed=1 ;;
         esac
     done
-    # A busy node stops the whole job early, so the others report nothing.
+    # A busy node, or one whose Docker is broken, stops the whole job early,
+    # so the others report nothing; either way the job goes elsewhere.
     # A cancelled job is not retried: someone wanted it stopped.
     if [ "$state" = CANCELLED ]; then
         result=1

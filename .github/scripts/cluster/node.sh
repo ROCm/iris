@@ -38,6 +38,18 @@ report() {
     fi
 }
 
+# broken <what failed>: this node's Docker cannot do its part although the image
+# is there (e.g. its data directory vanished under the daemon: "mkdir
+# .../docker/containers/...: no such file or directory"). Nothing the job did;
+# launch.sh resubmits without this node, as for one whose GPUs are busy. Image
+# load and build failures are not routed here: a failed build is usually the
+# Dockerfile's, and retrying it elsewhere would only repeat it.
+broken() {
+    log "docker failed to $1 on this node; it is excluded from the retry"
+    report "broken $(hostname -s)"
+    exit 1
+}
+
 MODE=${1:-}
 case "$MODE" in
     --preflight|--image-only) ;;
@@ -176,7 +188,8 @@ docker run -d --init --name "$NAME" \
     -e MASTER_ADDR="$MASTER" -e MASTER_PORT="${IRIS_CLUSTER_PORT:-29500}" \
     -e NCCL_SOCKET_IFNAME="$IFNAME" -e GLOO_SOCKET_IFNAME="$IFNAME" \
     "${nccl_env[@]}" \
-    "$IMAGE" bash -c 'mkdir -p "$HOME" && exec "$@"' bash "$@" >/dev/null
+    "$IMAGE" bash -c 'mkdir -p "$HOME" && exec "$@"' bash "$@" >/dev/null \
+    || broken "create the container"
 
 docker logs -f "$NAME" 2>&1 &
 # In the background and waited on, so a TERM from a cancelled job runs the
