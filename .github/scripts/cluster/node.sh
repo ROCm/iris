@@ -5,7 +5,7 @@
 # Runs on every node of a cluster CI job (job.sh starts it with srun, in the
 # shared checkout).
 #
-#   node.sh --preflight      check that the node's GPUs are free, and stop
+#   node.sh --preflight      check that the node's GPUs are free and Docker works, and stop
 #   node.sh --image-only     make sure the CI image is on this node, and stop
 #   node.sh --run <command...>  both, then run <command> in one container with all
 #                               of the node's GPUs and RDMA NICs
@@ -74,6 +74,19 @@ if [ -n "$busy" ]; then
     log "GPU memory already in use: $busy; containers: $(docker ps --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')"
     report "busy $(hostname -s)"
     exit 75
+fi
+# Docker must be able to create a container. A node whose Docker has lost its
+# data directory still loads the image, and fails only at `docker run`, after a
+# load that can take ten minutes. Creating (not starting) a container from an
+# image already on the node is that same step, in well under a second. The data
+# directory itself is root-only, so it cannot be checked directly. With no image
+# on the node there is nothing to create from, and the check is skipped.
+docker info >/dev/null 2>&1 || broken "answer (docker info)"
+probe_image=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -m 1 '^iris-cluster:' \
+              || docker images -q | head -n 1)
+if [ -n "$probe_image" ]; then
+    probe=$(docker create --network none "$probe_image" true 2>&1) || broken "create a container: $probe"
+    docker rm "$probe" >/dev/null 2>&1 || true
 fi
 if [ "$MODE" = "--preflight" ]; then
     exit 0
