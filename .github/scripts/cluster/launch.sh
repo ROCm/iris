@@ -127,10 +127,18 @@ launch_failure() {
     [[ "$1" == *JobLaunchFailure* || "$1" == *"dispatch confirmation failed"* || "$1" == *"prolog failure"* ]]
 }
 
+# exclude <nodes>: add a node or hostlist to EXCLUDE, once.
+exclude() {
+    case ",$EXCLUDE," in
+        *",$1,"*) ;;
+        *) EXCLUDE="${EXCLUDE:+$EXCLUDE,}$1" ;;
+    esac
+}
+
 # run_job <nodes> <time> <node.sh args...>: submit job.sh, follow its log, and
-# return 0 only if every node reported exit code 0; 2 if some node's GPUs were
-# already in use, or the job could not be started on the node(s) it was placed
-# on (either way those nodes are added to EXCLUDE); else 1. Each node writes
+# return 0 only if every node reported exit code 0; 2 if some node was busy or
+# its Docker broken, 3 if the job could not be started on the node(s) it was
+# placed on (either way those nodes are added to EXCLUDE); else 1. Each node writes
 # its own result file, since the scheduler has reported a job whose steps
 # failed as COMPLETED with exit code 0.
 run_job() {
@@ -152,7 +160,7 @@ run_job() {
     tail -n +1 -F "$log" 2>/dev/null &
     tailer=$!
     TAILER=$tailer
-    local unknown=0 placed="" detail reason bad_nodes=""
+    local unknown=0 placed="" planned="" detail reason bad_nodes=""
     while :; do
         heartbeat
         state=$(job_state "$JOB")
@@ -161,18 +169,26 @@ run_job() {
                 unknown=0
                 # While pending, remember the node(s) the scheduler placed the
                 # job on: once it bounces off them, the requeued job no longer
-                # names them.
+                # names them. A placement can fail within seconds, so poll
+                # often here, and also note the node the scheduler plans to use
+                # (SchedNodeList), the best guess when the placement itself was
+                # never seen.
                 detail=$(squeue -h -j "$JOB" -o '%R|%N' 2>/dev/null | head -n 1)
                 reason=${detail%%|*}
                 if [ -n "${detail#*|}" ]; then placed=${detail#*|}; fi
+                if [ -z "$placed" ]; then
+                    detail=$(scontrol show job "$JOB" 2>/dev/null | grep -o 'SchedNodeList=[^ ]*' | head -n 1)
+                    detail=${detail#SchedNodeList=}
+                    if [ -n "$detail" ] && [ "$detail" != "(null)" ]; then planned=$detail; fi
+                fi
                 if launch_failure "$reason"; then
-                    bad_nodes=$placed
-                    echo "[launch] job $JOB could not start on ${bad_nodes:-the node it was placed on}: $reason"
+                    bad_nodes=${placed:-$planned}
+                    echo "[launch] job $JOB could not start on ${bad_nodes:-the node it was placed on}$([ -z "$placed" ] && [ -n "$planned" ] && echo ' (planned node; the placement itself was not seen)'): $reason"
                     scancel "$JOB" || true
                     state=LAUNCH_FAILED
                     break
                 fi
-                nap 20
+                nap 5
                 ;;
             RUNNING|CONFIGURING|COMPLETING|SUSPENDED|REQUEUED) unknown=0; nap 20 ;;
             "")
@@ -197,23 +213,25 @@ run_job() {
         # Retry elsewhere. If the node could not be told (the job bounced
         # between two polls), retry anyway: the scheduler may pick another.
         if [ -n "$bad_nodes" ]; then
-            EXCLUDE="${EXCLUDE:+$EXCLUDE,}$bad_nodes"
+            exclude "$bad_nodes"
         fi
         echo "[launch] job $JOB ended: $state"
         rm -rf "$IRIS_CLUSTER_RESULTS"
         JOB=""
-        return 2
+        return 3
     fi
     for ((n = 0; n < nodes; n++)); do
         rc=$(cat "$IRIS_CLUSTER_RESULTS/node$n.rc" 2>/dev/null || echo "no result")
         echo "[launch] job $JOB node $n: $rc"
         case "$rc" in
             0) ;;
-            busy\ *) EXCLUDE="${EXCLUDE:+$EXCLUDE,}${rc#busy }"; busy=1 ;;
+            busy\ *) exclude "${rc#busy }"; busy=1 ;;
+            broken\ *) exclude "${rc#broken }"; busy=1 ;;
             *) failed=1 ;;
         esac
     done
-    # A busy node stops the whole job early, so the others report nothing.
+    # A busy node, or one whose Docker is broken, stops the whole job early,
+    # so the others report nothing; either way the job goes elsewhere.
     # A cancelled job is not retried: someone wanted it stopped.
     if [ "$state" = CANCELLED ]; then
         result=1
@@ -229,18 +247,37 @@ run_job() {
 }
 
 # run_with_retries <nodes> <time> <node.sh args...>: run_job, resubmitting
-# without nodes that were busy or could not start the job, up to
-# IRIS_CLUSTER_RETRIES (default 2) times.
+# without nodes that were busy or broken, up to IRIS_CLUSTER_RETRIES (default 2)
+# times. A job that never started costs no work, and launch failures come in
+# bursts when the scheduler itself is unwell (several nodes' agents failing at
+# once, often without saying which), so those are retried every 30 s for up to
+# IRIS_CLUSTER_LAUNCH_RETRY_MINUTES (default 120) after the first one. The
+# workflows' timeouts leave room for that window plus a run.
 EXCLUDE=""
 run_with_retries() {
-    local attempt rc
-    for ((attempt = 0; ; attempt++)); do
+    local rc retries=0 launch_failures=0 first_failure=0
+    local window=$(( ${IRIS_CLUSTER_LAUNCH_RETRY_MINUTES:-120} * 60 ))
+    while :; do
         rc=0
         run_job "$@" || rc=$?
-        if [ "$rc" != 2 ] || [ "$attempt" -ge "${IRIS_CLUSTER_RETRIES:-2}" ]; then
-            return "$rc"
-        fi
-        echo "[launch] resubmitting without nodes: ${EXCLUDE:-(none identified)}"
+        case "$rc" in
+            2)
+                retries=$((retries + 1))
+                [ "$retries" -le "${IRIS_CLUSTER_RETRIES:-2}" ] || return 2
+                echo "[launch] resubmitting without nodes: $EXCLUDE"
+                ;;
+            3)
+                launch_failures=$((launch_failures + 1))
+                [ "$first_failure" != 0 ] || first_failure=$SECONDS
+                if [ $((SECONDS - first_failure)) -ge "$window" ]; then
+                    echo "[launch] the scheduler could not start the job ($launch_failures attempts over $((window / 60)) minutes); it looks unhealthy"
+                    return 2
+                fi
+                echo "[launch] resubmitting in 30s without nodes: ${EXCLUDE:-(none identified)}"
+                nap 30
+                ;;
+            *) return "$rc" ;;
+        esac
     done
 }
 

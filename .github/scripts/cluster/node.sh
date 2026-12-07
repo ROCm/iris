@@ -5,7 +5,7 @@
 # Runs on every node of a cluster CI job (job.sh starts it with srun, in the
 # shared checkout).
 #
-#   node.sh --preflight      check that the node's GPUs are free, and stop
+#   node.sh --preflight      check that the node's GPUs are free and Docker works, and stop
 #   node.sh --image-only     make sure the CI image is on this node, and stop
 #   node.sh --run <command...>  both, then run <command> in one container with all
 #                               of the node's GPUs and RDMA NICs
@@ -38,6 +38,26 @@ report() {
     fi
 }
 
+# broken <what failed>: this node's Docker cannot do its part although the image
+# is there (e.g. its data directory vanished under the daemon: "mkdir
+# .../docker/containers/...: no such file or directory"). Nothing the job did;
+# launch.sh resubmits without this node, as for one whose GPUs are busy. Image
+# load and build failures are not routed here: a failed build is usually the
+# Dockerfile's, and retrying it elsewhere would only repeat it.
+broken() {
+    log "docker failed to $1 on this node; it is excluded from the retry"
+    report "broken $(hostname -s)"
+    exit 1
+}
+
+# node_side_docker_error <docker's stderr>: whether a failed docker call failed
+# because of this node's Docker rather than what was asked of it: daemon not
+# answering, its data directory gone, or its disk full. Anything else (a bad
+# mount, a bad flag) would fail the same way on every node, so it fails the job.
+node_side_docker_error() {
+    grep -qiE 'Cannot connect to the Docker daemon|(mkdir|open|stat) [^:]*/docker/[^:]*: no such file or directory|no space left on device' <<<"$1"
+}
+
 MODE=${1:-}
 case "$MODE" in
     --preflight|--image-only) ;;
@@ -62,6 +82,27 @@ if [ -n "$busy" ]; then
     log "GPU memory already in use: $busy; containers: $(docker ps --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')"
     report "busy $(hostname -s)"
     exit 75
+fi
+# Docker must be able to create a container. A node whose Docker has lost its
+# data directory still loads the image, and fails only at `docker run`, after a
+# load that can take ten minutes. Creating (not starting) a container from an
+# image already on the node is that same step, in well under a second. The data
+# directory itself is root-only, so it cannot be checked directly. With no image
+# on the node there is nothing to create from, and the check is skipped.
+docker info >/dev/null 2>&1 || broken "answer (docker info)"
+probe_image=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -m 1 '^iris-cluster:' \
+              || docker images -q | head -n 1)
+if [ -n "$probe_image" ]; then
+    # The container id on stdout, any message on stderr: a warning printed on
+    # success must not end up in the id, or the probe container would be left.
+    probe_err=$(mktemp)
+    if probe=$(docker create --network none "$probe_image" true 2>"$probe_err"); then
+        docker rm "$probe" >/dev/null 2>&1 || true
+        rm -f "$probe_err"
+    else
+        msg=$(cat "$probe_err"); rm -f "$probe_err"
+        broken "create a container: $msg"
+    fi
 fi
 if [ "$MODE" = "--preflight" ]; then
     exit 0
@@ -158,6 +199,7 @@ trap cleanup EXIT
 trap 'cleanup; exit 143' TERM INT
 
 log "image $IMAGE; command: $*"
+run_err=$(mktemp)
 # As the invoking user, so whatever the command writes to the checkout belongs
 # to the runner. spur_job_id lets the cluster's epilog reap the container if
 # this script is killed before its trap runs.
@@ -176,7 +218,16 @@ docker run -d --init --name "$NAME" \
     -e MASTER_ADDR="$MASTER" -e MASTER_PORT="${IRIS_CLUSTER_PORT:-29500}" \
     -e NCCL_SOCKET_IFNAME="$IFNAME" -e GLOO_SOCKET_IFNAME="$IFNAME" \
     "${nccl_env[@]}" \
-    "$IMAGE" bash -c 'mkdir -p "$HOME" && exec "$@"' bash "$@" >/dev/null
+    "$IMAGE" bash -c 'mkdir -p "$HOME" && exec "$@"' bash "$@" >/dev/null 2>"$run_err" || {
+    msg=$(cat "$run_err"); rm -f "$run_err"
+    log "docker run failed: $msg"
+    if node_side_docker_error "$msg"; then
+        broken "create the container"
+    fi
+    report 1
+    exit 1
+}
+rm -f "$run_err"
 
 docker logs -f "$NAME" 2>&1 &
 # In the background and waited on, so a TERM from a cancelled job runs the

@@ -28,12 +28,13 @@ watchdog &
 WATCHDOG=$!
 trap 'kill "$WATCHDOG" 2>/dev/null' EXIT
 
-# First, every node checks that its GPUs are free; if one is busy, stop here
-# rather than leave the other nodes waiting for it. launch.sh reads which.
+# First, every node checks that its GPUs are free and its Docker works; if one
+# is busy or broken, stop here rather than leave the other nodes waiting for it.
+# launch.sh reads which, and resubmits without it.
 srun --ntasks-per-node=1 --label bash .github/scripts/cluster/node.sh --preflight
 # srun's exit status has not reflected a failed task (it returned 0 after one
 # exited 75), so go by the result files the nodes write instead.
-if grep -qs '^busy' "$RESULTS"/node*.rc; then
+if grep -qsE '^(busy|broken) ' "$RESULTS"/node*.rc; then
     exit 75
 fi
 # Then every node gets the image, as its own step: a node loading the saved

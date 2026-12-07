@@ -22,7 +22,9 @@ jobs:
     # are for that hardware.
     runs-on: [self-hosted, mi355x-slurm]
     # A few minutes normally; up to ~1.5 h when the run has to build a new image.
-    timeout-minutes: 120
+    # A run takes ~15 min, but launch.sh keeps resubmitting a job the
+    # scheduler cannot start for up to 2 hours (IRIS_CLUSTER_LAUNCH_RETRY_MINUTES).
+    timeout-minutes: 165
 
     steps:
       - name: Checkout repository
