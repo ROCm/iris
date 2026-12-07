@@ -61,7 +61,9 @@ jobs:
     name: CCL benchmark (Iris vs RCCL, MI355X)
     runs-on: [self-hosted, mi355x-slurm]
     # PRs: a few minutes normally; up to ~1.5 h when the run has to build a new image.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 120 || 360 }}
+    # A PR sweep takes ~15 min, but launch.sh keeps resubmitting a job the
+    # scheduler cannot start for up to 2 hours (IRIS_CLUSTER_LAUNCH_RETRY_MINUTES).
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 165 || 360 }}
 
     # Dispatch inputs are bound to environment variables rather than
     # interpolated into run: blocks. ${{ }} expansion happens before the shell

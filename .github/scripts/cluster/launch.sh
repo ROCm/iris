@@ -248,12 +248,13 @@ run_job() {
 # without nodes that were busy or broken, up to IRIS_CLUSTER_RETRIES (default 2)
 # times. A job that never started costs no work, and launch failures come in
 # bursts when the scheduler itself is unwell (several nodes' agents failing at
-# once), so those have their own, longer budget, IRIS_CLUSTER_LAUNCH_RETRIES
-# (default 5), with a wait that doubles from one minute up to eight: up to
-# about 23 minutes of waiting in all, to ride out a short incident.
+# once, often without saying which), so those are retried every 30 s for up to
+# IRIS_CLUSTER_LAUNCH_RETRY_MINUTES (default 120) after the first one. The
+# workflows' timeouts leave room for that window plus a run.
 EXCLUDE=""
 run_with_retries() {
-    local rc retries=0 launch_retries=0 wait
+    local rc retries=0 launch_failures=0 first_failure=0
+    local window=$(( ${IRIS_CLUSTER_LAUNCH_RETRY_MINUTES:-120} * 60 ))
     while :; do
         rc=0
         run_job "$@" || rc=$?
@@ -264,15 +265,14 @@ run_with_retries() {
                 echo "[launch] resubmitting without nodes: $EXCLUDE"
                 ;;
             3)
-                launch_retries=$((launch_retries + 1))
-                if [ "$launch_retries" -gt "${IRIS_CLUSTER_LAUNCH_RETRIES:-5}" ]; then
-                    echo "[launch] the job could not be started $launch_retries times; the scheduler looks unhealthy"
+                launch_failures=$((launch_failures + 1))
+                [ "$first_failure" != 0 ] || first_failure=$SECONDS
+                if [ $((SECONDS - first_failure)) -ge "$window" ]; then
+                    echo "[launch] the scheduler could not start the job ($launch_failures attempts over $((window / 60)) minutes); it looks unhealthy"
                     return 2
                 fi
-                wait=$((60 << (launch_retries - 1)))
-                [ "$wait" -le 480 ] || wait=480
-                echo "[launch] resubmitting in ${wait}s without nodes: ${EXCLUDE:-(none identified)}"
-                nap "$wait"
+                echo "[launch] resubmitting in 30s without nodes: ${EXCLUDE:-(none identified)}"
+                nap 30
                 ;;
             *) return "$rc" ;;
         esac
