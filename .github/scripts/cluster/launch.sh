@@ -176,9 +176,11 @@ run_job() {
                 detail=$(squeue -h -j "$JOB" -o '%R|%N' 2>/dev/null | head -n 1)
                 reason=${detail%%|*}
                 if [ -n "${detail#*|}" ]; then placed=${detail#*|}; fi
-                detail=$(scontrol show job "$JOB" 2>/dev/null | grep -o 'SchedNodeList=[^ ]*' | head -n 1)
-                detail=${detail#SchedNodeList=}
-                if [ -n "$detail" ] && [ "$detail" != "(null)" ]; then planned=$detail; fi
+                if [ -z "$placed" ]; then
+                    detail=$(scontrol show job "$JOB" 2>/dev/null | grep -o 'SchedNodeList=[^ ]*' | head -n 1)
+                    detail=${detail#SchedNodeList=}
+                    if [ -n "$detail" ] && [ "$detail" != "(null)" ]; then planned=$detail; fi
+                fi
                 if launch_failure "$reason"; then
                     bad_nodes=${placed:-$planned}
                     echo "[launch] job $JOB could not start on ${bad_nodes:-the node it was placed on}$([ -z "$placed" ] && [ -n "$planned" ] && echo ' (planned node; the placement itself was not seen)'): $reason"

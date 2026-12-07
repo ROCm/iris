@@ -50,6 +50,14 @@ broken() {
     exit 1
 }
 
+# node_side_docker_error <docker's stderr>: whether a failed docker call failed
+# because of this node's Docker rather than what was asked of it: daemon not
+# answering, its data directory gone, or its disk full. Anything else (a bad
+# mount, a bad flag) would fail the same way on every node, so it fails the job.
+node_side_docker_error() {
+    grep -qiE 'Cannot connect to the Docker daemon|(mkdir|open|stat) [^:]*/docker/[^:]*: no such file or directory|no space left on device' <<<"$1"
+}
+
 MODE=${1:-}
 case "$MODE" in
     --preflight|--image-only) ;;
@@ -85,8 +93,16 @@ docker info >/dev/null 2>&1 || broken "answer (docker info)"
 probe_image=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -m 1 '^iris-cluster:' \
               || docker images -q | head -n 1)
 if [ -n "$probe_image" ]; then
-    probe=$(docker create --network none "$probe_image" true 2>&1) || broken "create a container: $probe"
-    docker rm "$probe" >/dev/null 2>&1 || true
+    # The container id on stdout, any message on stderr: a warning printed on
+    # success must not end up in the id, or the probe container would be left.
+    probe_err=$(mktemp)
+    if probe=$(docker create --network none "$probe_image" true 2>"$probe_err"); then
+        docker rm "$probe" >/dev/null 2>&1 || true
+        rm -f "$probe_err"
+    else
+        msg=$(cat "$probe_err"); rm -f "$probe_err"
+        broken "create a container: $msg"
+    fi
 fi
 if [ "$MODE" = "--preflight" ]; then
     exit 0
@@ -183,6 +199,7 @@ trap cleanup EXIT
 trap 'cleanup; exit 143' TERM INT
 
 log "image $IMAGE; command: $*"
+run_err=$(mktemp)
 # As the invoking user, so whatever the command writes to the checkout belongs
 # to the runner. spur_job_id lets the cluster's epilog reap the container if
 # this script is killed before its trap runs.
@@ -201,8 +218,16 @@ docker run -d --init --name "$NAME" \
     -e MASTER_ADDR="$MASTER" -e MASTER_PORT="${IRIS_CLUSTER_PORT:-29500}" \
     -e NCCL_SOCKET_IFNAME="$IFNAME" -e GLOO_SOCKET_IFNAME="$IFNAME" \
     "${nccl_env[@]}" \
-    "$IMAGE" bash -c 'mkdir -p "$HOME" && exec "$@"' bash "$@" >/dev/null \
-    || broken "create the container"
+    "$IMAGE" bash -c 'mkdir -p "$HOME" && exec "$@"' bash "$@" >/dev/null 2>"$run_err" || {
+    msg=$(cat "$run_err"); rm -f "$run_err"
+    log "docker run failed: $msg"
+    if node_side_docker_error "$msg"; then
+        broken "create the container"
+    fi
+    report 1
+    exit 1
+}
+rm -f "$run_err"
 
 docker logs -f "$NAME" 2>&1 &
 # In the background and waited on, so a TERM from a cancelled job runs the
