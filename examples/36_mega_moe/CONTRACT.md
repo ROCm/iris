@@ -1,0 +1,43 @@
+# A1 data contract (shared by kernels/; change only by agreement)
+
+Notation: `world` ranks, `E` experts total, `E_loc = E // world` (expert `e` lives on rank `e // E_loc`,
+local id `e % E_loc`), `H` hidden, `I` inter, `K` topk, `T_r` tokens on rank r, `BM = 128` m-tile rows.
+Numerics: `bf16` (first) and `fp8` F1 (`common/reference.py`: per-token act scale, per-output-channel weight
+scale, GEMM1 output requantized per row). All cross-rank buffers live on the iris symmetric heap.
+
+## Receive side (destination rank d), written by dispatch, read by GEMM1/GEMM2
+
+Rows are grouped by local expert; each expert's segment starts at a multiple of `BM` (padded).
+Inside a segment rows are ordered by (source rank, token, k).
+
+| buffer | shape / dtype | meaning |
+|---|---|---|
+| `recv_x` | `[MAX_ROWS, H]` bf16 or fp8 | token rows |
+| `recv_scale` | `[MAX_ROWS]` fp32 | per-row act scale (fp8 only; 1.0 for bf16) |
+| `recv_src` | `[MAX_ROWS]` int32 | `src_rank * 2**24 + token * K + k`, `-1` on pad rows; decode per lane with `kernels/src_code.slot_of` (GEMM2_ISSUE.md) |
+| `recv_weight` | `[MAX_ROWS]` fp32 | routing weight of (token, k); 0 on pad rows |
+| `tile_expert` | `[MAX_TILES]` int32 | local expert of m-tile `t` (rows `t*BM .. t*BM+BM-1`); `-1` past the last tile |
+| `num_tiles` | `[1]` int32 | valid m-tiles (device scalar; kernels launch on `MAX_TILES` and exit early) |
+
+`MAX_ROWS = world * max(T) * K + E_loc * (BM - 1)`, rounded up to `BM`; `MAX_TILES = MAX_ROWS // BM`.
+
+## GEMM1 (local): `h = swiglu(recv_x @ w1[e].T)`
+- `w1`: `[E_loc, 2I, H]` in kernel layout `interleave_gate_up(group=16)` (16 gate rows, 16 up rows, ...),
+  fp8 with `w1_scale [E_loc, 2I]` (same interleave) or bf16.
+- out `h`: `[MAX_ROWS, I]` bf16, or fp8 + `h_scale [MAX_ROWS]` fp32. Pad rows: anything (never sent).
+- fp8 needs scratch `Gemm1Workspace` (bf16 `h_tmp [MAX_ROWS, I]`, `amax [MAX_ROWS, I/BLOCK_N]`); pre-allocate it
+  for graph capture.
+
+## GEMM2 + scatter: `y = recv_weight * (h @ w2[e].T)`, sent to its source
+- `w2`: `[E_loc, H, I]`, fp8 with `w2_scale [E_loc, H]` or bf16.
+- Row with `recv_src = s*2**24 + j` is stored with `iris.store` into `combine_buf[j, :]` on rank `s`.
+- `combine_buf`: symmetric, `[MAX_T * K, H]` bf16 (slot `token*K + k`).
+
+## Combine (rank r)
+`out[t] = sum_k combine_buf[t*K + k]` in fp32 over `k` with `ids[t, k] != -1`, stored bf16 `[T_r, H]`.
+
+## Sync in A1
+Kernel boundaries order local work only. Cross-rank points: counts → plan; plan ready → dispatch writes;
+dispatch done → GEMM1; GEMM2 scatter done → combine. Every in-kernel flag that publishes data uses
+`cta_release_fence` / `cta_acquire_fence` (probes/RESULTS.md, "P2 finding"); flags carry an epoch and are
+compared by equality, so graph replays need no memset.
