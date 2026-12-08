@@ -105,6 +105,11 @@ graph replays clean for w4 and a8w4):
 | a8w4 | 0.37 | 3.56 | 1.62 | 0.27 | 5.46 |
 | FlyDSL MegaMoEV2 a8w4 | ~0.155 | 2.25-2.30 | ~2.2 (incl. combine) | | ~4.5 |
 
+Prepare as three Triton kernels (`kernels/prepare.py`: block histograms; count exchange + scan of the block
+histograms; stable counting sort + plan, bit-identical to the torch version `prepare_torch`): prepare stage
+0.05-0.06 ms instead of 0.31-0.33 (quant separate, ~0.04), a8w4 uniform full-layer replay 4.91 ms instead of 5.28
+(same HEAD, all five routes pass, 1000 replays clean).
+
 Open: a8w4 GEMM1 inside the fused stage1 is ~0.6 ms slower than w4 (standalone they are within 0.05 ms; an 8-warp /
 32x32 stage1 config gives the same 3.54-3.58 ms); GEMM2 + scatter does not get faster with w4 (scatter bound).
 

@@ -8,15 +8,20 @@ Per call, on every rank (no host sync, graph-capturable):
 1. ``quant``: fp8 F1 rows (per-token scale, bit-identical to ``common.reference.quant_fp8_rowwise``; also the
    activations of ``w4``), or fp8 rows with one E8M0 scale per 32 columns (``a8w4``, :func:`quant_mxfp8`,
    bit-identical to ``common.reference.quant_mxfp8_act``); bf16 rows pass through.
-2. Sort the ``(token, k)`` entries stably by global expert id (``-1`` last): entries of one destination
-   and one expert become contiguous, in (token, k) order. Histogram ``cnt[E]`` = this rank's count row.
-3. ``_count_exchange_kernel``: bump the epoch, write the count row into ``count_mat[rank]`` on every
-   rank, CTA release fence, raise ``count_flag[rank]`` everywhere, wait for every source's flag.
-4. Plan from the full ``count_mat [src, dst * E_loc + e]``, computed identically on every rank (so a
-   source knows its row offsets in each destination without a plan-ready message):
-   segment of expert ``e`` on ``d`` starts at ``seg_base[d, e]`` (multiple of ``BM``), source ``s``'s rows
-   of that expert follow the rows of sources ``< s``. The destination side gets ``tile_expert`` and
-   ``num_tiles`` (CONTRACT.md).
+2. The ``(token, k)`` entries in stable order of global expert id (``-1`` last), ``perm``: entries of one
+   destination and one expert become contiguous, in (token, k) order. Histogram ``cnt[E]`` = this rank's count
+   row. ``_hist_kernel``: a histogram per block of ``Plan.BLK`` entries (and per program).
+3. ``_exchange_scan_kernel``: bump the epoch, write the count row into ``count_mat[rank]`` on every rank, CTA
+   release fence, raise ``count_flag[rank]`` everywhere, wait for every source's flag. Its other programs scan
+   the block histograms (``blockoff``) meanwhile.
+4. ``_plan_kernel``: plan from the full ``count_mat [src, dst * E_loc + e]``, computed identically on every rank
+   (so a source knows its row offsets in each destination without a plan-ready message): segment of expert ``e``
+   on ``d`` starts at ``seg_base[d, e]`` (multiple of ``BM``), source ``s``'s rows of that expert follow the rows
+   of sources ``< s`` (or interleave with them, :func:`prepare`). The destination side gets ``tile_expert``,
+   ``num_tiles`` and ``tile_rows`` (CONTRACT.md). A stable counting sort: an entry's sorted position is
+   ``bstart[e] + blockoff[block, e] + (earlier entries of e in its block)``.
+
+:func:`prepare_torch` is the torch reference of steps 2-4 (bit-identical outputs, ~30 launches).
 
 Why no PLAN_READY flag: a source writes payload rows for call ``n + 1`` only after its combine of call
 ``n``, which waited for every destination's GEMM2 scatter of call ``n``, which ran after that
@@ -116,6 +121,29 @@ def quant_mxfp8(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor):
 
 
 @triton.jit
+def _exchange_send(c, m, offs, count_mat, count_flag, epoch_ptr, heap_bases, rank, WORLD: tl.constexpr,
+                   E: tl.constexpr):  # fmt: skip
+    """Step 3, first half: bump the epoch, write this rank's count row ``c`` (lanes ``offs``, mask ``m``) into
+    ``count_mat[rank]`` on every rank, CTA release fence, raise ``count_flag[rank]`` everywhere. Returns the epoch."""
+    ep = tl.load(epoch_ptr) + 1
+    tl.store(epoch_ptr, ep)
+    for r in tl.static_range(WORLD):
+        iris.store(count_mat + rank * E + offs, c, rank, r, heap_bases, mask=m)
+    cta_release_fence()
+    for r in tl.static_range(WORLD):
+        iris.atomic_xchg(count_flag + rank, ep, rank, r, heap_bases, sem="release", scope="sys")
+    return ep
+
+
+@triton.jit
+def _exchange_wait(ep, count_flag, diag_ptr, WORLD: tl.constexpr, TIMEOUT: tl.constexpr):
+    """Step 3, second half: wait for every source's flag, then acquire."""
+    for src in tl.static_range(WORLD):
+        spin_eq(count_flag + src, ep, diag_ptr, SITE_COUNT, src, ep, TIMEOUT)
+    cta_acquire_fence()
+
+
+@triton.jit
 def _count_exchange_kernel(
     cnt_ptr,  # [E] int32, this rank's count row
     count_mat,  # [WORLD, E] int32, symmetric
@@ -129,23 +157,202 @@ def _count_exchange_kernel(
     BLOCK_E: tl.constexpr,
     TIMEOUT: tl.constexpr,
 ):
-    ep = tl.load(epoch_ptr) + 1
-    tl.store(epoch_ptr, ep)
     offs = tl.arange(0, BLOCK_E)
     m = offs < E
     c = tl.load(cnt_ptr + offs, mask=m)
-    for r in tl.static_range(WORLD):
-        iris.store(count_mat + rank * E + offs, c, rank, r, heap_bases, mask=m)
-    cta_release_fence()
-    for r in tl.static_range(WORLD):
-        iris.atomic_xchg(count_flag + rank, ep, rank, r, heap_bases, sem="release", scope="sys")
-    for src in tl.static_range(WORLD):
-        spin_eq(count_flag + src, ep, diag_ptr, SITE_COUNT, src, ep, TIMEOUT)
-    cta_acquire_fence()
+    ep = _exchange_send(c, m, offs, count_mat, count_flag, epoch_ptr, heap_bases, rank, WORLD, E)
+    _exchange_wait(ep, count_flag, diag_ptr, WORLD, TIMEOUT)
+
+
+@triton.jit
+def _hist_kernel(ids_ptr, n, hist_ptr, ptot_ptr, E: tl.constexpr, E1: tl.constexpr, BLK: tl.constexpr,
+                 SUB: tl.constexpr):  # fmt: skip
+    """Blocks ``SUB * pid ..`` of ``BLK`` entries: ``hist[b] = histogram`` (bin ``E``: id ``-1``), and their sum
+    ``ptot[pid]``. Plain stores, no atomics: a device-scope atomic total read with a plain load by the next kernel
+    was occasionally stale under back-to-back graph replays (EP8)."""
+    bins = tl.arange(0, E1)
+    tot = tl.zeros((E1,), dtype=tl.int32)
+    for k in tl.static_range(SUB):
+        b = tl.program_id(0) * SUB + k
+        offs = b * BLK + tl.arange(0, BLK)
+        m = offs < n
+        v = tl.load(ids_ptr + offs, mask=m, other=-1)
+        h = tl.histogram(tl.where(v >= 0, v, E), E1, mask=m)
+        tl.store(hist_ptr + b * E1 + bins, h, mask=b * BLK < n)
+        tot += h
+    tl.store(ptot_ptr + tl.program_id(0) * E1 + bins, tot)
+
+
+@triton.jit
+def _exchange_scan_kernel(
+    ptot_ptr,  # [np, E1] int32: histograms of the hist kernel's programs
+    cnt_ptr,  # [E] int32 out: this rank's count row
+    hist_ptr,  # [nb, E1] per-block histograms
+    blockoff_ptr,  # [nb, E1] out: entries of each expert in the blocks before b
+    nb,
+    n_prog,
+    count_mat,
+    count_flag,
+    epoch_ptr,
+    diag_ptr,
+    heap_bases,
+    rank,
+    WORLD: tl.constexpr,
+    E: tl.constexpr,
+    E1: tl.constexpr,
+    HB: tl.constexpr,
+    CB: tl.constexpr,
+    TIMEOUT: tl.constexpr,
+):
+    """Program 0: count exchange. Programs ``1 + c``: exclusive scan over blocks of the histogram columns
+    ``c * CB ..`` (independent of the exchange; done by the time the plan kernel starts)."""
+    pid = tl.program_id(0)
+    if pid == 0:
+        bins = tl.arange(0, E1)
+        me = bins < E
+        c = tl.zeros((E1,), dtype=tl.int32)
+        for p0 in range(0, n_prog, HB):
+            rows = p0 + tl.arange(0, HB)
+            c += tl.sum(
+                tl.load(ptot_ptr + rows[:, None] * E1 + bins[None, :], mask=(rows < n_prog)[:, None], other=0), 0
+            )
+        tl.store(cnt_ptr + bins, c, mask=me)
+        ep = _exchange_send(c, me, bins, count_mat, count_flag, epoch_ptr, heap_bases, rank, WORLD, E)
+        _exchange_wait(ep, count_flag, diag_ptr, WORLD, TIMEOUT)
+    else:
+        cols = (pid - 1) * CB + tl.arange(0, CB)
+        carry = tl.zeros((CB,), dtype=tl.int32)
+        for b0 in range(0, nb, HB):
+            rows = b0 + tl.arange(0, HB)
+            m = (rows < nb)[:, None]
+            off = rows[:, None] * E1 + cols[None, :]
+            h = tl.load(hist_ptr + off, mask=m, other=0)
+            tl.store(blockoff_ptr + off, tl.cumsum(h, 0) - h + carry[None, :], mask=m)
+            carry += tl.sum(h, 0)
+
+
+@triton.jit
+def _excl_cumsum(x):
+    return tl.cumsum(x, 0) - x
+
+
+@triton.jit
+def _plan_block(ids_ptr, n, pid, blockoff_ptr, count_mat, perm_ptr, dst_row_ptr, rank, WORLD: tl.constexpr,
+                W_P2: tl.constexpr, E: tl.constexpr, E1: tl.constexpr, L: tl.constexpr, BLK: tl.constexpr,
+                BM: tl.constexpr, INTERLEAVE: tl.constexpr):  # fmt: skip
+    """``perm`` and ``dst_row`` of the entries of block ``pid``.
+
+    Entry ``i`` of the block with expert ``e`` (bin ``E`` for id ``-1``) is the ``r``-th of its expert in the block
+    (``r`` = earlier entries of the block with the same expert), so its index within (this rank, ``e``) is
+    ``i_local = blockoff[pid, e] + r`` and its position in ``torch.sort(stable=True)`` is ``bstart[e] + i_local``.
+    """
+    # per-expert vectors over the flat expert id. count_mat is written by peers over the fabric: read it from memory
+    # (.cv: sc0 sc1), never from an L2 line another program's XCD may hold from an earlier call
+    e1 = tl.arange(0, E1)
+    s = tl.arange(0, W_P2)
+    cm = (s[:, None] < WORLD) & (e1[None, :] < E)
+    C = tl.load(count_mat + s[:, None] * E + e1[None, :], mask=cm, other=0, cache_modifier=".cv")
+    padded = (tl.sum(C, 0) + BM - 1) // BM * BM  # [dst * L + l]
+    excl = _excl_cumsum(padded)
+    seg_base = excl - tl.gather(excl, (e1 // L) * L, 0)  # start of the segment of (dst, l) on dst
+    cnt = tl.sum(tl.where(s[:, None] == rank, C, 0), 0)
+    bstart = _excl_cumsum(tl.where(e1 == E, n - tl.sum(cnt, 0), cnt))
+    blockoff = tl.load(blockoff_ptr + pid * E1 + e1)
+
+    i = tl.arange(0, BLK)
+    offs = pid * BLK + i
+    valid = offs < n
+    v = tl.load(ids_ptr + offs, mask=valid, other=-1)
+    key = tl.where(v >= 0, v, E)
+    r = tl.sum(((key[:, None] == key[None, :]) & (i[None, :] < i[:, None])).to(tl.int32), 1)
+    il = tl.gather(blockoff, key, 0) + r
+    pos = tl.gather(bstart, key, 0) + il
+    tl.store(perm_ptr + pos, offs, mask=valid)
+    g = tl.minimum(key, E - 1)
+    if INTERLEAVE:
+        cm_g = (s < WORLD)[None, :] & valid[:, None]  # [entry, src]: count of (src, g)
+        cg = tl.load(count_mat + s[None, :] * E + g[:, None], mask=cm_g, other=0, cache_modifier=".cv")
+        before = (s < rank)[None, :]
+        dst = tl.sum(tl.minimum(cg, il[:, None]), 1) + tl.sum(((cg > il[:, None]) & before).to(tl.int32), 1)
+        dst += tl.gather(seg_base, g, 0)
+    else:
+        my_base = seg_base + tl.sum(tl.where((s < rank)[:, None], C, 0), 0)
+        dst = tl.gather(my_base, g, 0) + il
+    tl.store(dst_row_ptr + pos, dst, mask=valid)
+
+
+@triton.jit
+def _plan_dst(count_mat, dst_start_ptr, tile_expert_ptr, num_tiles_ptr, tile_rows_ptr, rank, max_tiles, q,
+              WORLD: tl.constexpr, W_P2: tl.constexpr, E: tl.constexpr, L: tl.constexpr, L_P2: tl.constexpr,
+              TB: tl.constexpr, BM: tl.constexpr, TILE_ROWS: tl.constexpr):  # fmt: skip
+    """m-tiles ``q * TB ..`` of this rank's ``tile_expert`` (and ``tile_rows``); program ``q == 0`` also writes
+    ``num_tiles`` and ``dst_start`` (source side)."""
+    l = tl.arange(0, L_P2)
+    s = tl.arange(0, W_P2)
+    m = (s < WORLD)[:, None] & (l < L)[None, :]
+    rows = tl.sum(tl.load(count_mat + s[:, None] * E + rank * L + l[None, :], mask=m, other=0, cache_modifier=".cv"), 0)
+    tiles = (rows + BM - 1) // BM
+    tiles_end = tl.cumsum(tiles, 0)
+    if q == 0:
+        tl.store(num_tiles_ptr, tl.sum(tiles, 0))
+        mine = tl.load(count_mat + rank * E + s[:, None] * L + l[None, :], mask=m, other=0, cache_modifier=".cv")
+        tl.store(dst_start_ptr + s + 1, tl.cumsum(tl.sum(mine, 1), 0), mask=s < WORLD)
+        tl.store(dst_start_ptr, 0)
+    t = q * TB + tl.arange(0, TB)
+    tm = t < max_tiles
+    te = tl.sum(((tiles_end[None, :] <= t[:, None]) & (l < L)[None, :]).to(tl.int32), 1)  # searchsorted(right=True)
+    tl.store(tile_expert_ptr + t, tl.where(te < L, te, -1), mask=tm)
+    if TILE_ROWS:
+        sel = l[None, :] == tl.minimum(te, L - 1)[:, None]
+        ft = tl.sum(tl.where(sel, (tiles_end - tiles)[None, :], 0), 1)
+        rr = tl.sum(tl.where(sel, rows[None, :], 0), 1)
+        left = tl.minimum(tl.maximum(rr - (t - ft) * BM, 0), BM)
+        tl.store(tile_rows_ptr + t, tl.where(te < L, left, 0), mask=tm)
+
+
+@triton.jit
+def _plan_kernel(
+    ids_ptr,
+    n,
+    blockoff_ptr,
+    count_mat,  # [WORLD, E] int32, filled by the exchange
+    perm_ptr,
+    dst_row_ptr,
+    dst_start_ptr,
+    tile_expert_ptr,
+    num_tiles_ptr,
+    tile_rows_ptr,
+    rank,
+    max_tiles,
+    WORLD: tl.constexpr,
+    W_P2: tl.constexpr,
+    E: tl.constexpr,
+    E1: tl.constexpr,
+    L: tl.constexpr,
+    L_P2: tl.constexpr,
+    BLK: tl.constexpr,
+    TB: tl.constexpr,
+    BM: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+    TILE_ROWS: tl.constexpr,
+):
+    """Step 4. Programs ``b < nb = cdiv(n, BLK)``: block ``b`` of the entries; programs ``nb + q``: m-tiles
+    ``q * TB ..`` of the destination tables."""
+    pid = tl.program_id(0)
+    nb = tl.cdiv(n, BLK)
+    if pid < nb:
+        _plan_block(ids_ptr, n, pid, blockoff_ptr, count_mat, perm_ptr, dst_row_ptr, rank, WORLD, W_P2, E, E1, L,
+                    BLK, BM, INTERLEAVE)  # fmt: skip
+    else:
+        _plan_dst(count_mat, dst_start_ptr, tile_expert_ptr, num_tiles_ptr, tile_rows_ptr, rank, max_tiles, pid - nb,
+                  WORLD, W_P2, E, L, L_P2, TB, BM, TILE_ROWS)  # fmt: skip
 
 
 class Plan:
     """Per-call routing tables. Source side: ``perm``, ``dst_row``, ``dst_start``. Destination side: CONTRACT.md."""
+
+    BLK = 128  # entries per block (one program of the plan kernel)
+    SUB = 4  # blocks per program of the histogram kernel
 
     def __init__(self, world, shape, max_tokens, max_tiles, bm, device, ctx):
         E, K = shape.experts, shape.topk
@@ -158,10 +365,24 @@ class Plan:
         self.num_tiles = torch.zeros(1, dtype=torch.int32, device=device)
         # valid (non-pad) rows of each m-tile on this rank; filled by prepare(..., tile_rows=True) (fused stage1)
         self.tile_rows = torch.zeros(max_tiles, dtype=torch.int32, device=device)
+        # scratch of prepare(): per-block histograms (bin E: id -1), their exclusive scan over blocks, and the
+        # histograms of the histogram kernel's programs (``SUB`` blocks each)
+        self.e1 = max(64, triton.next_power_of_2(E + 1))  # tl.histogram: bins % 64 == 0 on AMD
+        nb = max(1, triton.cdiv(max_tokens * K, self.BLK))
+        self.hist = torch.zeros((nb, self.e1), dtype=torch.int32, device=device)
+        self.blockoff = torch.zeros((nb, self.e1), dtype=torch.int32, device=device)
+        self.ptot = torch.zeros((triton.cdiv(nb, self.SUB), self.e1), dtype=torch.int32, device=device)
 
 
 def prepare(sync, plan: Plan, shape, ids: torch.Tensor, bm: int, interleave: bool = True, tile_rows: bool = False):
-    """Steps 2-4 above (quant is separate: :func:`quant_fp8`). ``ids``: [T, K] int32 global expert ids.
+    """Steps 2-4 above in three launches (quant is separate: :func:`quant_fp8`). ``ids``: [T, K] int32 global ids.
+
+    ``_hist_kernel`` (one program per ``Plan.SUB`` blocks of ``Plan.BLK`` entries): block histograms.
+    ``_exchange_scan_kernel``: count exchange (one CTA), and the scan of the block histograms (column slices).
+    ``_plan_kernel`` (one program per block, plus one per ``TB`` m-tiles): ``perm`` and ``dst_row`` of the block's
+    entries, and the destination tables. Bit-identical to :func:`prepare_torch`; no host sync. As before, a rank
+    must not start the next call's exchange before every peer has seen this call's count flag (flags compare by
+    equality); in the layer the combine orders this.
 
     ``tile_rows``: also fill ``plan.tile_rows`` (valid rows per m-tile on this rank, 0 past the last tile): the
     value every m-tile's ``TILE_READY`` counter reaches in the fused stage1 (pad rows are never sent).
@@ -170,6 +391,69 @@ def prepare(sync, plan: Plan, shape, ids: torch.Tensor, bm: int, interleave: boo
     source that has one, in source order) instead of source-major. Then every GEMM2 tile sends rows to all sources
     at once instead of one source (one link) at a time.
     """
+    world, rank = sync.world, sync.rank
+    E, L = shape.experts, shape.local_experts(world)
+    n = ids.numel()
+    assert ids.dtype == torch.int32 and ids.is_contiguous() and n <= plan.perm.numel()
+    BLK, nb = Plan.BLK, triton.cdiv(n, Plan.BLK)
+    n_prog = triton.cdiv(nb, Plan.SUB)
+    if nb:
+        _hist_kernel[(n_prog,)](ids, n, plan.hist, plan.ptot, E=E, E1=plan.e1, BLK=BLK, SUB=Plan.SUB, num_warps=4)
+    CB = 64
+    _exchange_scan_kernel[(1 + plan.e1 // CB,)](
+        plan.ptot,
+        plan.cnt,
+        plan.hist,
+        plan.blockoff,
+        nb,
+        n_prog,
+        plan.count_mat,
+        sync.count_flag,
+        sync.epoch,
+        sync.diag,
+        sync.heap_bases,
+        rank,
+        WORLD=world,
+        E=E,
+        E1=plan.e1,
+        HB=64,
+        CB=CB,
+        TIMEOUT=sync.timeout,
+        num_warps=4,
+    )
+    TB = 128
+    _plan_kernel[(nb + triton.cdiv(plan.tile_expert.numel(), TB),)](
+        ids,
+        n,
+        plan.blockoff,
+        plan.count_mat,
+        plan.perm,
+        plan.dst_row,
+        plan.dst_start,
+        plan.tile_expert,
+        plan.num_tiles,
+        plan.tile_rows,
+        rank,
+        plan.tile_expert.numel(),
+        WORLD=world,
+        W_P2=triton.next_power_of_2(world),
+        E=E,
+        E1=plan.e1,
+        L=L,
+        L_P2=triton.next_power_of_2(L),
+        BLK=BLK,
+        TB=TB,
+        BM=bm,
+        INTERLEAVE=interleave,
+        TILE_ROWS=tile_rows,
+        num_warps=4,
+    )
+
+
+def prepare_torch(
+    sync, plan: Plan, shape, ids: torch.Tensor, bm: int, interleave: bool = True, tile_rows: bool = False
+):
+    """Reference for :func:`prepare` (torch ops + :func:`_count_exchange_kernel`; same outputs, ~30 launches)."""
     world, rank = sync.world, sync.rank
     E, L = shape.experts, shape.local_experts(world)
     device = ids.device
