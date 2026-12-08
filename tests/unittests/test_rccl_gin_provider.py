@@ -563,6 +563,86 @@ def test_rdma_put_signal_reaches_every_peer(rdma_ctx):
         ctx.rdma.destroy_device_comm(dc)
 
 
+TILE_H, TILE_W, SRC_PITCH, DST_PITCH = 64, 48, 80, 96  # int32 words; pitches differ from the width and each other
+
+
+@triton.jit
+def _rdma_put_tile_to_peers(
+    send,
+    recv,
+    rank,
+    heap_bases,
+    rdma_ctx,
+    flags,
+    H: tl.constexpr,
+    W: tl.constexpr,
+    SP: tl.constexpr,
+    DP: tl.constexpr,
+    BACKEND: tl.constexpr,
+):
+    """Program ``peer``: 2D put of this rank's H x W tile for ``peer`` into ``peer``'s
+    ``recv[rank]`` (different pitches on each side), raising the int32 heap flag ``flags[rank]``
+    on ``peer`` behind it: the copy-engine ops' completion pattern."""
+    peer = tl.program_id(0)
+    if peer != rank:
+        rdma.put_tile_signal(send + peer * H * SP, recv + rank * H * DP, W * 4, H, SP * 4, DP * 4, rank, peer,
+                             heap_bases, rdma_ctx, 0, flags + rank, 1, BACKEND)  # fmt: skip
+
+
+@triton.jit
+def _wait_flags(flags, rank, max_polls, timed_out):
+    src = tl.program_id(0)
+    if src != rank:
+        polls = 0
+        while (tl.load(flags + src, cache_modifier=".cv", volatile=True) < 1) & (polls < max_polls):
+            polls += 1
+        if polls >= max_polls:
+            tl.store(timed_out + src, 1)
+
+
+def test_rdma_put_tile_signal(rdma_ctx):
+    """iris.rdma.device put_tile_signal on RCCL's anvil SDMA backend (NCCL_GIN_TYPE=7): the strided
+    tile lands at the destination pitch, the bytes between rows stay untouched, and the int32 heap
+    flag it raises (one per source, adjacent, so a 64-bit signal would corrupt its neighbour) is
+    seen only after the data."""
+    ctx = rdma_ctx
+    if not ctx.rdma.gin_available or ctx.rdma.gin_type_name != "anvil_sdma":
+        pytest.skip("needs RCCL's anvil SDMA GIN backend (NCCL_GIN_TYPE=7)")
+    ws, me = ctx.get_num_ranks(), ctx.get_rank()
+    dev = ctx.get_heap_bases().device
+    rows = torch.arange(TILE_H, device=dev, dtype=torch.int32)[:, None] * 1000
+    cols = torch.arange(SRC_PITCH, device=dev, dtype=torch.int32)[None, :]
+    send = ctx.zeros(ws, TILE_H, SRC_PITCH, dtype=torch.int32)
+    for peer in range(ws):
+        send[peer] = me * 1_000_000 + peer * 100_000 + rows + cols
+    recv = ctx.zeros(ws, TILE_H, DST_PITCH, dtype=torch.int32)
+    recv.fill_(-1)
+    flags = ctx.zeros(ws, dtype=torch.int32)
+    timed_out = torch.zeros(ws, dtype=torch.int32, device=dev)
+    dc = ctx.rdma.device_comm(signal_count=1)
+    try:
+        rctx = ctx.rdma.device_context(dc)
+        ctx.barrier()
+        _rdma_put_tile_to_peers[(ws,)](send, recv, me, ctx.get_heap_bases(), rctx, flags, H=TILE_H, W=TILE_W,
+                                       SP=SRC_PITCH, DP=DST_PITCH, BACKEND=ctx.rdma.BACKEND_ID, num_warps=4,
+                                       extern_libs=ctx.rdma.extern_libs())  # fmt: skip
+        _wait_flags[(ws,)](flags, me, MAX_POLLS, timed_out)
+        torch.cuda.synchronize()
+        assert not timed_out.any(), f"no completion flag from ranks {timed_out.nonzero().flatten().tolist()}"
+        expect_flags = torch.ones(ws, dtype=torch.int32, device=dev)
+        expect_flags[me] = 0
+        assert torch.equal(flags, expect_flags), f"flags {flags.tolist()}: each source must add exactly 1 to its own"
+        for src in range(ws):
+            if src == me:
+                continue
+            expect = src * 1_000_000 + me * 100_000 + rows + cols[:, :TILE_W]
+            assert torch.equal(recv[src, :, :TILE_W], expect), f"tile from rank {src}"
+            assert torch.all(recv[src, :, TILE_W:] == -1), f"rank {src} wrote past the tile width"
+        ctx.barrier()
+    finally:
+        ctx.rdma.destroy_device_comm(dc)
+
+
 def test_rdma_device_barrier_needs_direct_peers(rdma_ctx):
     """device_barrier writes flags with iris atomics, which only reach direct
     peers; it must refuse rather than fault when some are not."""

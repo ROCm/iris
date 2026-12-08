@@ -57,6 +57,35 @@ def _device_initiated_modes():
     return [False, True]
 
 
+def _copy_engine_backends():
+    backend = os.environ.get("IRIS_TEST_COPY_ENGINE_BACKEND")
+    if backend in {"xio", "rccl_gin"}:
+        return [backend]
+    return ["xio", "rccl_gin"]
+
+
+def _make_context(heap_size: int, backend: str):
+    """An Iris context for the copy-engine ``backend``; skips where it is unavailable."""
+    if backend == "xio":
+        return iris.iris(heap_size, engines=("sdma",))
+    from iris.experimental.rccl_gin import RcclGinUnavailable
+
+    try:
+        ctx = iris.iris(heap_size, engines=("rdma",))
+    except RcclGinUnavailable as exc:
+        pytest.skip(f"RCCL GIN unavailable: {exc}")
+    if ctx.rdma.gin_type_name != "anvil_sdma" or not all(ctx.rdma.direct):
+        gin_type = ctx.rdma.gin_type_name
+        ctx.rdma.close()
+        pytest.skip(f"needs RCCL's anvil SDMA GIN backend (NCCL_GIN_TYPE=7) on one node; RCCL brought up {gin_type!r}")
+    return ctx
+
+
+def _close_context(ctx) -> None:
+    if ctx.rdma is not None:
+        ctx.rdma.close()
+
+
 def _heap_size() -> int:
     return int(os.environ.get("IRIS_TEST_HEAP_SIZE", 1 << 33))
 
@@ -212,14 +241,17 @@ def _make_selector(M, N, K, dtype, device):
 
 @pytest.mark.parametrize("dtype, atol, rtol", [(torch.float16, 5e-2, 5e-2)])
 @pytest.mark.parametrize("device_initiated", _device_initiated_modes())
+@pytest.mark.parametrize("backend", _copy_engine_backends())
 @pytest.mark.parametrize("M,K_local,N", _param_shapes())
-def test_all_gather_matmul_copy_engine(dtype, atol, rtol, device_initiated, M, K_local, N):
+def test_all_gather_matmul_copy_engine(dtype, atol, rtol, device_initiated, backend, M, K_local, N):
     """Test all_gather_matmul_copy_engine against torch all_gather + matmul."""
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
+    if backend == "rccl_gin" and not device_initiated:
+        pytest.skip("the rccl_gin copy engine is device-initiated only")
 
     heap_size = _heap_size()
-    ctx = iris.iris(heap_size, engines=("sdma",))
+    ctx = _make_context(heap_size, backend)
     rank = ctx.get_rank()
     world_size = ctx.get_num_ranks()
     K = K_local * world_size
@@ -270,8 +302,10 @@ def test_all_gather_matmul_copy_engine(dtype, atol, rtol, device_initiated, M, K
         world_size,
         atol,
         rtol,
-        f"device_initiated={device_initiated}, M={M}, K_local={K_local}, N={N}",
+        f"backend={backend}, device_initiated={device_initiated}, M={M}, K_local={K_local}, N={N}",
     )
+    ctx.barrier()
+    _close_context(ctx)
 
     # Clean up to prevent OOM in subsequent tests
     del A_sharded, B, A_sharded_shmem, B_shmem, output, workspace

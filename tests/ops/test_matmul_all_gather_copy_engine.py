@@ -44,6 +44,35 @@ def _copy_engine_modes():
     return ["host", "device"]
 
 
+def _copy_engine_backends():
+    backend = os.environ.get("IRIS_TEST_COPY_ENGINE_BACKEND")
+    if backend in {"xio", "rccl_gin"}:
+        return [backend]
+    return ["xio", "rccl_gin"]
+
+
+def _make_context(heap_size: int, backend: str):
+    """An Iris context for the copy-engine ``backend``; skips where it is unavailable."""
+    if backend == "xio":
+        return iris.iris(heap_size, engines=("sdma",))
+    from iris.experimental.rccl_gin import RcclGinUnavailable
+
+    try:
+        ctx = iris.iris(heap_size, engines=("rdma",))
+    except RcclGinUnavailable as exc:
+        pytest.skip(f"RCCL GIN unavailable: {exc}")
+    if ctx.rdma.gin_type_name != "anvil_sdma" or not all(ctx.rdma.direct):
+        gin_type = ctx.rdma.gin_type_name
+        ctx.rdma.close()
+        pytest.skip(f"needs RCCL's anvil SDMA GIN backend (NCCL_GIN_TYPE=7) on one node; RCCL brought up {gin_type!r}")
+    return ctx
+
+
+def _close_context(ctx) -> None:
+    if ctx.rdma is not None:
+        ctx.rdma.close()
+
+
 def _heap_size() -> int:
     return int(os.environ.get("IRIS_TEST_HEAP_SIZE", 1 << 33))
 
@@ -182,13 +211,16 @@ def _make_selector(M_local, N, K, dtype, device):
 
 @pytest.mark.parametrize("dtype, atol, rtol", [(torch.float16, 5e-2, 5e-2)])
 @pytest.mark.parametrize("copy_engine_mode", _copy_engine_modes())
+@pytest.mark.parametrize("backend", _copy_engine_backends())
 @pytest.mark.parametrize("M,N,K", _param_shapes())
-def test_matmul_all_gather_copy_engine(dtype, atol, rtol, copy_engine_mode, M, N, K):
+def test_matmul_all_gather_copy_engine(dtype, atol, rtol, copy_engine_mode, backend, M, N, K):
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
+    if backend == "rccl_gin" and copy_engine_mode == "host":
+        pytest.skip("the rccl_gin copy engine is device-initiated only")
 
     heap_size = _heap_size()
-    shmem = iris.iris(heap_size, engines=("sdma",))
+    shmem = _make_context(heap_size, backend)
     rank = shmem.get_rank()
     world_size = shmem.get_num_ranks()
     device = torch.device(f"cuda:{rank}")
@@ -250,6 +282,7 @@ def test_matmul_all_gather_copy_engine(dtype, atol, rtol, copy_engine_mode, M, N
     _assert_gathered_rows_match(output, A_local, B, rank, world_size, atol, rtol, copy_engine_mode)
 
     shmem.barrier()
+    _close_context(shmem)
     del output
     del B
     del A_local

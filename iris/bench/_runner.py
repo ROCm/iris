@@ -488,6 +488,8 @@ def _run_benchmarks_worker(
                 )
 
     ctx.barrier()
+    if ctx.rdma is not None:
+        ctx.rdma.close()  # collective; RCCL's communicator must go before the process group
     dist.destroy_process_group()
 
     return all_results if rank == 0 else []
@@ -533,7 +535,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--engines",
         type=str,
         default="",
-        help="Comma-separated Iris copy engines to set up, e.g. 'sdma' (needs `pip install iris[sdma]`)",
+        help=(
+            "Comma-separated Iris engines to set up: 'sdma' (rocm-xio, needs `pip install iris[sdma]`) or "
+            "'rdma' (RCCL GIN; with NCCL_GIN_TYPE=7 the copy-engine ops use RCCL's anvil SDMA backend)"
+        ),
     )
     parser.add_argument(
         "--n_warmup",

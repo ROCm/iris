@@ -6,6 +6,7 @@
 
 import torch
 import iris.bench as bench
+from iris.ops.copy_engine_gin import RCCL_GIN, resolve_copy_engine_backend
 
 from iris.ops.all_gather_matmul_copy_engine import (
     all_gather_matmul_copy_engine as _copy_engine,
@@ -28,8 +29,12 @@ def _make_selector(M: int, N: int, K: int, dtype: torch.dtype, device: torch.dev
 
 
 def _register_copy_engine(state, ctx, *, device_initiated: bool) -> None:
-    if ctx.get_copy_engine_ctx() is None:
-        state.skip("SDMA engine is not enabled; run with --engines sdma")
+    try:
+        backend = resolve_copy_engine_backend(ctx)
+    except RuntimeError as e:
+        state.skip(f"no copy engine ({e}); run with --engines sdma, or --engines rdma and NCCL_GIN_TYPE=7")
+    if backend == RCCL_GIN and not device_initiated:
+        state.skip("the rccl_gin copy engine is device-initiated only")
     M, N, K = state["M"], state["N"], state["K"]
     dtype = state["dtype"]
     rank = ctx.get_rank()
@@ -84,6 +89,7 @@ def _register_copy_engine(state, ctx, *, device_initiated: bool) -> None:
     state.add_counter("group_size_m", float(selector.group_m))
     state.add_counter("m_tiles_per_batch", float(m_tiles_per_batch))
     state.add_counter("device_initiated", 1.0 if device_initiated else 0.0)
+    state.add_counter("rccl_gin", 1.0 if backend == RCCL_GIN else 0.0)
 
     state.exec(_run)
 

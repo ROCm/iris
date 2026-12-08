@@ -211,6 +211,7 @@ For other setup methods, see the [Installation Guide](getting-started/installati
 - **[Taxonomy](conceptual/taxonomy.md)**: Multi-GPU programming patterns
 - **[Triggered Plans](conceptual/triggered-plans.md)**: Copy-engine transfers released by kernels
 - **[RCCL GIN and Wide EP](conceptual/rccl-gin.md)**: Transfers from kernels to GPUs outside the load/store fabric, and MoE dispatch/combine across fabric domains (experimental)
+- **[RCCL GIN anvil SDMA requirements](conceptual/rccl-gin-sdma-requirements.md)**: What the copy-engine ops need from RCCL's SDMA GIN backend (NCCL_GIN_TYPE=7) (experimental)
 
 ### 📖 **Reference**
 - **[Talks and Papers](reference/talks-and-papers.md)**: Publications, conference talks, and videos

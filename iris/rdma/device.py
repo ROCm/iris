@@ -81,6 +81,43 @@ def put(from_ptr, to_ptr, nbytes, from_rank, to_rank, heap_bases, rdma_ctx, cont
 
 
 @triton.jit
+def put_tile(
+    from_ptr,
+    to_ptr,
+    width_bytes,
+    height,
+    src_pitch,
+    dst_pitch,
+    from_rank,
+    to_rank,
+    heap_bases,
+    rdma_ctx,
+    context,
+    BACKEND: tl.constexpr,
+):
+    """2D strided ``put``: ``height`` rows of ``width_bytes``, ``src_pitch`` bytes
+    apart from ``from_ptr`` here, ``dst_pitch`` bytes apart at ``to_ptr``'s
+    counterpart on ``to_rank``. No signal; see ``put_tile_signal``."""
+    tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
+    if BACKEND == RCCL_GIN:
+        comm = tl.load(rdma_ctx)
+        win = tl.load(rdma_ctx + 1)
+        rccl_gin.put_tile(
+            comm,
+            context,
+            to_rank,
+            win,
+            _offset(to_ptr, from_rank, heap_bases),
+            dst_pitch,
+            win,
+            _offset(from_ptr, from_rank, heap_bases),
+            src_pitch,
+            width_bytes,
+            height,
+        )
+
+
+@triton.jit
 def put_value(to_ptr, value, from_rank, to_rank, heap_bases, rdma_ctx, context, BACKEND: tl.constexpr):
     """Write the int64 ``value`` to ``to_ptr``'s counterpart on ``to_rank``,
     with no signal. After a ``put`` on the same context it lands after that
@@ -113,3 +150,47 @@ def flush(rdma_ctx, context, BACKEND: tl.constexpr):
     tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
     if BACKEND == RCCL_GIN:
         rccl_gin.flush(tl.load(rdma_ctx), context)
+
+
+
+@triton.jit
+def put_tile_signal(
+    from_ptr,
+    to_ptr,
+    width_bytes,
+    height,
+    src_pitch,
+    dst_pitch,
+    from_rank,
+    to_rank,
+    heap_bases,
+    rdma_ctx,
+    context,
+    signal_ptr,
+    value,
+    BACKEND: tl.constexpr,
+):
+    """``put_tile``, then add ``value`` to the heap flag at ``signal_ptr``'s
+    counterpart on ``to_rank`` once the tile has landed there. Unlike
+    ``put_signal``'s signal ids, the flag is ordinary heap memory the receiver
+    polls with loads; observing it guarantees this tile's data is visible."""
+    tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
+    if BACKEND == RCCL_GIN:
+        comm = tl.load(rdma_ctx)
+        win = tl.load(rdma_ctx + 1)
+        rccl_gin.put_tile_signal(
+            comm,
+            context,
+            to_rank,
+            win,
+            _offset(to_ptr, from_rank, heap_bases),
+            dst_pitch,
+            win,
+            _offset(from_ptr, from_rank, heap_bases),
+            src_pitch,
+            width_bytes,
+            height,
+            win,
+            _offset(signal_ptr, from_rank, heap_bases),
+            value,
+        )

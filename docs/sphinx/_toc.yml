@@ -13,6 +13,7 @@ subtrees:
     - file: conceptual/taxonomy.md
     - file: conceptual/triggered-plans.md
     - file: conceptual/rccl-gin.md
+    - file: conceptual/rccl-gin-sdma-requirements.md
   - caption: Reference
     entries:
     - file: reference/talks-and-papers.md

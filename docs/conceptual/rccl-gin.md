@@ -281,7 +281,11 @@ the error messages names the cause:
 **GIN backends.** RCCL reports the one it brought up as `gin_type_name`:
 `proxy` (`NCCL_GIN_TYPE=2`), `rocshmem_gda` (6, GPU-initiated; needs RCCL built
 with `-DENABLE_ROCSHMEM_GIN=ON` and ROCm/rocm-systems#14034, and works through
-the same shim) or `anvil_sdma` (7). `RCCL_GIN_TYPE_LIST` enables several. By
+the same shim) or `anvil_sdma` (7; drives the SDMA engines to same-node peers.
+The shim compiles it in when RCCL ships its device header, or with
+`IRIS_RCCL_GIN_ANVIL_SDMA=on`. The copy-engine ops can run on it, see
+[RCCL GIN anvil SDMA requirements](rccl-gin-sdma-requirements.md)).
+`RCCL_GIN_TYPE_LIST` enables several. By
 default every GIN context to a peer shares one connection (queue pair), so
 spreading puts over contexts does not add bandwidth unless
 `NCCL_GIN_NCONNECTIONS` is raised.

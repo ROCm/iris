@@ -47,6 +47,25 @@ INCS=(-I "${RCCL_HOME}/include" -I "${RCCL_HOME}/include/rccl" -I "${ROCM_PATH}/
 #       with ROCm/rocm-systems#15594 (upstream __builtin_amdgcn_av_store_b128)
 #       and a Triton whose LLVM has that builtin (3.8 or newer). Same speed;
 #       it is the path RCCL itself is tested on.
+# ANVIL_SDMA compiles in RCCL's anvil SDMA GIN backend (NCCL_GIN_TYPE=7), which
+# RCCL's headers leave out unless ENABLE_ROCSHMEM_GIN is defined. Without it the
+# shim's backend switch has no case for type 7, and every call on a type-7
+# communicator is unreachable code. auto (default) enables it when the RCCL
+# install ships the backend's device header (sdma/anvil_device.hpp).
+ANVIL_SDMA="${ANVIL_SDMA:-auto}"
+if [ "$ANVIL_SDMA" = auto ]; then
+  ANVIL_SDMA=off
+  for d in "${RCCL_HOME}/include" "${RCCL_HOME}/include/rccl"; do
+    if [ -f "$d/sdma/anvil_device.hpp" ]; then ANVIL_SDMA=on; fi
+  done
+fi
+case "$ANVIL_SDMA" in
+  on) ANVIL_FLAGS=(-DNCCL_GIN_ANVIL_SDMA_ENABLE=1) ;;
+  off) ANVIL_FLAGS=() ;;
+  *) echo "ANVIL_SDMA must be auto, on or off, not '$ANVIL_SDMA'" >&2; exit 2 ;;
+esac
+echo "anvil SDMA GIN backend: $ANVIL_SDMA"
+
 case "$STORE_B128" in
   fallback) B128_FLAGS=(-DDWORDX4_INTRINSICS_FORCE_OFF) ;;
   native) B128_FLAGS=() ;;
@@ -55,7 +74,7 @@ esac
 
 "$CLANG" -x hip --cuda-device-only -emit-llvm -std=c++17 \
   --offload-arch="$ARCH" -fgpu-rdc -fvisibility=default -O3 \
-  ${B128_FLAGS[@]+"${B128_FLAGS[@]}"} \
+  ${B128_FLAGS[@]+"${B128_FLAGS[@]}"} ${ANVIL_FLAGS[@]+"${ANVIL_FLAGS[@]}"} \
   -Xclang -mcode-object-version=none \
   "${INCS[@]}" -c "${HERE}/iris_gin_device.hip" -o "${OUT}/iris_gin_device_${ARCH}.bc"
 

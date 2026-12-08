@@ -16,7 +16,9 @@ import torch
 import triton
 import triton.language as tl
 import iris
+from iris.rdma import device as rdma
 
+from .copy_engine_gin import RCCL_GIN, gin_copy_engine, resolve_copy_engine_backend
 from .workspace import FusedWorkspace
 from tritonblas.matmul import persistent_matmul_lt
 from tritonblas.config import EpilogueConfig
@@ -115,6 +117,99 @@ def _launch_wave_wait_submit_kernel(
                     DST_PITCH * elem_size,
                     MAX_TILES_PER_WAVE,
                 )
+
+
+@triton.jit()
+def _launch_wave_wait_put_kernel_gin(
+    C_local_base,
+    flags,
+    completion_signals,
+    flag_iteration,
+    wave_tile_counts,
+    wave_transfer_offsets,
+    wave_transfer_counts,
+    transfer_row_offsets,
+    transfer_col_offsets,
+    transfer_width_bytes,
+    transfer_heights,
+    heap_bases: tl.tensor,
+    rdma_ctx: tl.tensor,
+    started,
+    cur_rank: tl.constexpr,
+    world_size: tl.constexpr,
+    NUM_WAVES: tl.constexpr,
+    PITCH: tl.constexpr,
+    STRIDE_N: tl.constexpr,
+    BACKEND: tl.constexpr,
+):
+    """The RCCL GIN (anvil SDMA) form of _launch_wave_wait_submit_kernel: one program per peer.
+
+    GIN has no SDMA-side wait, so this program waits on the GPU: for each launch wave it spins until
+    the GEMM epilogue has counted all of the wave's tiles, then puts the wave's transfers to its
+    peer. The last transfer of the last wave is a put_tile_signal that raises this rank's completion
+    flag on the peer; the peer's SDMA queue is in order, so the flag follows every earlier tile.
+    Runs concurrently with the GEMM, on a side stream.
+    """
+    tl.atomic_add(started, 1, sem="relaxed")
+    dst_rank = tl.program_id(0)
+    if dst_rank != cur_rank:
+        ptr_dtype = C_local_base.dtype.element_ty
+        elem_size = ptr_dtype.itemsize
+        tl.static_assert(ptr_dtype.itemsize > 0, "the copy-engine ops do not support sub-byte element types")
+
+        last_wave = -1
+        for wave_id in range(NUM_WAVES):
+            if tl.load(wave_transfer_counts + wave_id) != 0:
+                last_wave = wave_id
+
+        for wave_id in range(NUM_WAVES):
+            transfer_start = tl.load(wave_transfer_offsets + wave_id)
+            transfer_count = tl.load(wave_transfer_counts + wave_id)
+            if transfer_count != 0:
+                wait_value = (flag_iteration + 1) * tl.load(wave_tile_counts + wave_id)
+                while tl.load(flags + wave_id, cache_modifier=".cv", volatile=True) < wait_value:
+                    pass
+                # Acquire the GEMM's tile stores before the copy engine reads them.
+                tl.atomic_add(flags + wave_id, 0, sem="acquire", scope="gpu")
+                for i in range(transfer_count):
+                    transfer_idx = transfer_start + i
+                    row_offset = tl.load(transfer_row_offsets + transfer_idx).to(tl.int64)
+                    col_offset = tl.load(transfer_col_offsets + transfer_idx).to(tl.int64)
+                    tile_ptr = C_local_base + (row_offset * PITCH + col_offset * STRIDE_N)
+                    width_bytes = tl.load(transfer_width_bytes + transfer_idx)
+                    height = tl.load(transfer_heights + transfer_idx)
+                    if (wave_id == last_wave) & (i == transfer_count - 1):
+                        rdma.put_tile_signal(
+                            tile_ptr,
+                            tile_ptr,
+                            width_bytes,
+                            height,
+                            PITCH * elem_size,
+                            PITCH * elem_size,
+                            cur_rank,
+                            dst_rank,
+                            heap_bases,
+                            rdma_ctx,
+                            0,
+                            completion_signals + cur_rank,
+                            1,
+                            BACKEND,
+                        )
+                    else:
+                        rdma.put_tile(
+                            tile_ptr,
+                            tile_ptr,
+                            width_bytes,
+                            height,
+                            PITCH * elem_size,
+                            PITCH * elem_size,
+                            cur_rank,
+                            dst_rank,
+                            heap_bases,
+                            rdma_ctx,
+                            0,
+                            BACKEND,
+                        )
 
 
 @triton.jit()
@@ -233,7 +328,7 @@ def matmul_all_gather_copy_engine_preamble(
     selector=None,
 ) -> FusedWorkspace:
     """Allocate workspace for matmul_all_gather_copy_engine including per-batch flags."""
-    shmem._require_copy_engine()
+    resolve_copy_engine_backend(shmem)
 
     from tritonblas.matmul import _make_matmul_selector
 
@@ -303,6 +398,7 @@ def matmul_all_gather_copy_engine(
     workspace: Optional[FusedWorkspace] = None,
     flag_iteration: int = 0,
     verbose: bool = False,
+    copy_engine_backend: Optional[str] = None,
 ) -> FusedWorkspace:
     """
     Fused matrix multiplication and all-gather using SDMA (copy engine) for scatter.
@@ -325,12 +421,16 @@ def matmul_all_gather_copy_engine(
                         Batch readiness counters are not reset each iteration;
                         the submit kernel waits for the generation-adjusted target.
         verbose: If True, print submit/main/quiet timing breakdown in sync mode
+        copy_engine_backend: "xio" (rocm-xio queues, ``engines=("sdma",)``) or "rccl_gin" (RCCL's
+            anvil SDMA GIN backend, ``engines=("rdma",)`` with ``NCCL_GIN_TYPE=7``). None (default)
+            picks the one ``shmem`` was set up for. With "rccl_gin" the submit kernel waits for each
+            launch wave on the GPU, on a side stream, instead of enqueueing SDMA-side waits.
 
     Returns:
         FusedWorkspace object
     """
     # Fail fast: without the SDMA engine the GEMM launched below would wait forever on flags.
-    shmem._require_copy_engine()
+    backend = resolve_copy_engine_backend(shmem, copy_engine_backend)
 
     M_local, K = A.shape
     K2, N = B.shape
@@ -390,28 +490,58 @@ def matmul_all_gather_copy_engine(
     submit_launch_start = time.perf_counter() if cpu_timing is not None else None
     submit_grid = (world_size,)
     c_local_base = output_tensor[rank * M_local :, :]
-    _launch_wave_wait_submit_kernel[submit_grid](
-        c_local_base,
-        workspace.locks,
-        workspace.completion_signals,
-        flag_iteration,
-        workspace.wave_tile_counts,
-        workspace.wave_transfer_offsets,
-        workspace.wave_transfer_counts,
-        workspace.transfer_row_offsets,
-        workspace.transfer_col_offsets,
-        workspace.transfer_width_bytes,
-        workspace.transfer_heights,
-        shmem.get_heap_bases(),
-        shmem.get_copy_engine_ctx(),
-        rank,
-        world_size,
-        workspace.num_waves,
-        workspace.max_tiles_per_wave,
-        stride_cm,
-        stride_cm,
-        stride_cn,
-    )
+    engine = gin_copy_engine(shmem) if backend == RCCL_GIN else None
+    if engine is not None:
+
+        def launch(started):
+            _launch_wave_wait_put_kernel_gin[submit_grid](
+                c_local_base,
+                workspace.locks,
+                workspace.completion_signals,
+                flag_iteration,
+                workspace.wave_tile_counts,
+                workspace.wave_transfer_offsets,
+                workspace.wave_transfer_counts,
+                workspace.transfer_row_offsets,
+                workspace.transfer_col_offsets,
+                workspace.transfer_width_bytes,
+                workspace.transfer_heights,
+                shmem.get_heap_bases(),
+                engine.rdma_ctx,
+                started,
+                rank,
+                world_size,
+                workspace.num_waves,
+                stride_cm,
+                stride_cn,
+                engine.backend_id,
+                extern_libs=engine.extern_libs,
+            )
+
+        engine.launch_submitter(launch, world_size)
+    else:
+        _launch_wave_wait_submit_kernel[submit_grid](
+            c_local_base,
+            workspace.locks,
+            workspace.completion_signals,
+            flag_iteration,
+            workspace.wave_tile_counts,
+            workspace.wave_transfer_offsets,
+            workspace.wave_transfer_counts,
+            workspace.transfer_row_offsets,
+            workspace.transfer_col_offsets,
+            workspace.transfer_width_bytes,
+            workspace.transfer_heights,
+            shmem.get_heap_bases(),
+            shmem.get_copy_engine_ctx(),
+            rank,
+            world_size,
+            workspace.num_waves,
+            workspace.max_tiles_per_wave,
+            stride_cm,
+            stride_cm,
+            stride_cn,
+        )
     if cpu_timing is not None:
         cpu_timing["submit_launch_ms"] = (time.perf_counter() - submit_launch_start) * 1000.0
     if timing_events is not None:
@@ -444,6 +574,8 @@ def matmul_all_gather_copy_engine(
         work_stealing=False,
         epilogue_config=epilogue_config,
     )
+    if engine is not None:
+        engine.join()
     if cpu_timing is not None:
         cpu_timing["main_launch_ms"] = (time.perf_counter() - main_launch_start) * 1000.0
     if timing_events is not None:

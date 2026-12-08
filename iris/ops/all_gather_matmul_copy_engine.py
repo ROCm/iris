@@ -17,9 +17,11 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 import iris
+from iris.rdma import device as rdma
 from tritonblas.matmul import persistent_matmul_lt
 from tritonblas.config import PrologueConfig
 
+from .copy_engine_gin import RCCL_GIN, gin_copy_engine, resolve_copy_engine_backend
 from .workspace import FusedWorkspace
 
 
@@ -97,6 +99,68 @@ def _batch_submit_kernel(
         )
 
 
+@triton.jit
+def _batch_submit_kernel_gin(
+    A_sharded,
+    staged_a,
+    flags_ptr,
+    M,
+    K_local,
+    stride_am,
+    stride_sa_m,
+    stride_sa_k,
+    heap_bases_ptr: tl.tensor,
+    rdma_ctx: tl.tensor,
+    cur_rank: tl.constexpr,
+    world_size: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    NUM_M_TILES: tl.constexpr,
+    M_TILES_PER_BATCH: tl.constexpr,
+    BACKEND: tl.constexpr,
+):
+    """The RCCL GIN (anvil SDMA) form of _batch_submit_kernel: one program per destination rank.
+
+    Each batch is one put_tile_signal: the tile, then an add to the batch's flag in the peer's heap,
+    queued behind it on the peer's SDMA queue. The host copies the local shard before this kernel,
+    on the same stream; the local program only raises the local flags.
+    """
+    dst_rank = tl.program_id(0)
+
+    ptr_dtype = A_sharded.dtype.element_ty
+    elem_size = ptr_dtype.itemsize
+    tl.static_assert(ptr_dtype.itemsize > 0, "the copy-engine ops do not support sub-byte element types")
+
+    num_batches = (NUM_M_TILES + M_TILES_PER_BATCH - 1) // M_TILES_PER_BATCH
+    rows_per_batch = M_TILES_PER_BATCH * BLOCK_SIZE_M
+
+    for batch_id in range(num_batches):
+        if dst_rank == cur_rank:
+            tl.atomic_add(flags_ptr + batch_id, 1, sem="release", scope="gpu")
+        else:
+            src_m_offset = batch_id * rows_per_batch
+            tile_height = tl.minimum(M - src_m_offset, rows_per_batch)
+            src_m_offset_i64 = (src_m_offset + 0 * stride_am).to(tl.int64)
+            dst_k_offset_i64 = (cur_rank * K_local + 0 * stride_sa_k).to(tl.int64)
+            src_ptr = A_sharded + src_m_offset_i64 * stride_am
+            dst_ptr = staged_a + (src_m_offset_i64 * stride_sa_m + dst_k_offset_i64 * stride_sa_k)
+            rdma.put_tile_signal(
+                src_ptr,
+                dst_ptr,
+                K_local * elem_size,
+                tile_height,
+                stride_am * elem_size,
+                stride_sa_m * elem_size,
+                cur_rank,
+                dst_rank,
+                heap_bases_ptr,
+                rdma_ctx,
+                0,
+                flags_ptr + batch_id,
+                1,
+                BACKEND,
+            )
+
+
 def all_gather_matmul_copy_engine_preamble(
     shmem,
     A_sharded: torch.Tensor,
@@ -112,7 +176,7 @@ def all_gather_matmul_copy_engine_preamble(
         staged_a_layout: "k_contiguous" (default, row-major (M,K)) or
                          "m_contiguous" (col-major, stored as (K,M) transposed).
     """
-    shmem._require_copy_engine()
+    resolve_copy_engine_backend(shmem)
 
     from tritonblas.matmul import _make_matmul_selector
 
@@ -230,6 +294,7 @@ def all_gather_matmul_copy_engine(
     trace: bool = False,
     verbose: bool = False,
     device_initiated: bool = False,
+    copy_engine_backend: Optional[str] = None,
 ) -> FusedWorkspace:
     """
     All-gather + matmul with copy engine orchestrating remote tile transfers.
@@ -244,11 +309,16 @@ def all_gather_matmul_copy_engine(
             "k_contiguous" — (M,K) row-major, K is fast dim.
             "m_contiguous" — (M,K) with M as fast dim.
         device_initiated: If True, use device-side WGs to initiate SDMA transfers instead of host.
+        copy_engine_backend: "xio" (rocm-xio queues, ``engines=("sdma",)``) or "rccl_gin" (RCCL's
+            anvil SDMA GIN backend, ``engines=("rdma",)`` with ``NCCL_GIN_TYPE=7``; device-initiated
+            only). None (default) picks the one ``shmem`` was set up for.
         trace: Not supported yet; must be False.
         k_per_flag: Retained for call compatibility; ignored by the current per-batch design.
     """
     # Fail fast: without the SDMA engine the GEMM launched below would wait forever on flags.
-    shmem._require_copy_engine()
+    backend = resolve_copy_engine_backend(shmem, copy_engine_backend)
+    if backend == RCCL_GIN and not device_initiated:
+        raise NotImplementedError("copy_engine_backend='rccl_gin' is device-initiated only; pass device_initiated=True")
     if trace:
         raise NotImplementedError("trace=True is not supported for all_gather_matmul_copy_engine yet")
 
@@ -359,7 +429,44 @@ def all_gather_matmul_copy_engine(
 
     sdma_start_time = time.perf_counter()
 
-    if device_initiated:
+    if backend == RCCL_GIN:
+        if stride_sa_k != 1 or stride_am != K_local or stride_ak != 1:
+            raise NotImplementedError(
+                "copy_engine_backend='rccl_gin' needs a contiguous A_sharded and the k_contiguous staged_a layout"
+            )
+        # As with xio, the submitter only enqueues (put_tile_signal per batch and peer) and exits, so it
+        # runs before the GEMM on the same stream.
+        engine = gin_copy_engine(shmem)
+        # The local shard: a plain device copy, which the local program's flag raises follow.
+        workspace.aux_buffer[:, rank * K_local : (rank + 1) * K_local].copy_(A_sharded)
+        _batch_submit_kernel_gin[(world_size,)](
+            A_sharded,
+            workspace.aux_buffer,
+            workspace.locks,
+            M,
+            K_local,
+            stride_am,
+            stride_sa_m,
+            stride_sa_k,
+            shmem.get_heap_bases(),
+            engine.rdma_ctx,
+            rank,
+            world_size,
+            selector.block_m,
+            num_m_tiles,
+            m_tiles_per_batch,
+            engine.backend_id,
+            extern_libs=engine.extern_libs,
+        )
+        persistent_matmul_lt(
+            workspace.aux_buffer,
+            B,
+            output_tensor,
+            selector,
+            bias=None,
+            prologue_config=prologue_config,
+        )
+    elif device_initiated:
         # Device-initiated: keep the known-good split path in production.
         # The combined COMM_WGS+GEMM kernel remains in this file as an
         # experimental option, but we do not use it by default.

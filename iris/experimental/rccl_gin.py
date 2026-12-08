@@ -252,6 +252,11 @@ def _store_b128() -> str:
     return os.environ.get("IRIS_RCCL_GIN_STORE_B128", "fallback")
 
 
+def _anvil_sdma() -> str:
+    """build.sh's ANVIL_SDMA: "auto" (default), "on" or "off"; see build.sh."""
+    return os.environ.get("IRIS_RCCL_GIN_ANVIL_SDMA", "auto")
+
+
 def _build_key(rccl_home: str, rocm_path: str, arch: str) -> str:
     h = hashlib.sha256()
     for name in _SOURCES:
@@ -261,7 +266,7 @@ def _build_key(rccl_home: str, rocm_path: str, arch: str) -> str:
             f = Path(rccl_home) / d / header
             if f.exists():
                 h.update(f.read_bytes())
-    h.update(f"{os.path.realpath(rccl_home)}|{os.path.realpath(rocm_path)}|{arch}|{_store_b128()}".encode())
+    h.update(f"{os.path.realpath(rccl_home)}|{os.path.realpath(rocm_path)}|{arch}|{_store_b128()}|{_anvil_sdma()}".encode())
     return h.hexdigest()[:16]
 
 
@@ -297,6 +302,7 @@ def _ensure_built() -> Path:
         tmp = Path(tempfile.mkdtemp(dir=out.parent, prefix=f"{out.name}.tmp."))
         env = dict(os.environ, RCCL_HOME=rccl_home, ROCM_PATH=rocm_path, ARCH=arch, OUT=str(tmp))
         env["STORE_B128"] = _store_b128()
+        env["ANVIL_SDMA"] = _anvil_sdma()
         _log.info(f"rccl_gin: building the shim against {rccl_home} for {arch} into {out}")
         proc = subprocess.run(["bash", str(_SRC_DIR / "build.sh")], env=env, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -408,7 +414,11 @@ _lsa_ptr = _extern("iris_gin_lsa_ptr", [_i64, _i64, _i32], _i64)
 _put = _extern("iris_gin_put", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64], _i32)
 _put_value = _extern("iris_gin_put_value", [_i64, _i32, _i32, _i64, _i64, _i64], _i32)
 _put_signal = _extern("iris_gin_put_signal", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i32, _i64], _i32)
+_put_tile = _extern("iris_gin_put_tile", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64], _i32)
 _flush = _extern("iris_gin_flush", [_i64, _i32], _i32)
+_put_tile_signal = _extern(
+    "iris_gin_put_tile_signal", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64], _i32
+)
 _flush_timeout = _extern("iris_gin_flush_timeout", [_i64, _i32, _i64], _i32)
 _read_signal = _extern("iris_gin_read_signal", [_i64, _i32, _i32], _i64)
 _wait_signal = _extern("iris_gin_wait_signal", [_i64, _i32, _i32, _i64], _i32)
@@ -464,6 +474,59 @@ def put_signal(comm, context, peer, dst_win, dst_offset, src_win, src_offset, nb
         tl.cast(src_offset, tl.int64),
         tl.cast(nbytes, tl.int64),
         tl.cast(signal, tl.int32),
+        tl.cast(value, tl.int64),
+    )
+
+
+@triton.jit
+def put_tile(comm, context, peer, dst_win, dst_offset, dst_pitch, src_win, src_offset, src_pitch, width, height):
+    """2D strided ``put``: ``height`` rows of ``width`` bytes, ``src_pitch`` bytes
+    apart from ``src_win+src_offset`` here, ``dst_pitch`` bytes apart at
+    ``dst_win+dst_offset`` on world rank ``peer``. No signal.
+
+    One backend copy if this RCCL has ``ncclGin::putTile``, else one ``put``
+    per row (a dense tile, with both pitches equal to ``width``, is always one
+    put). See docs/conceptual/rccl-gin-sdma-requirements.md."""
+    _put_tile(
+        tl.cast(comm, tl.int64),
+        tl.cast(context, tl.int32),
+        tl.cast(peer, tl.int32),
+        tl.cast(dst_win, tl.int64),
+        tl.cast(dst_offset, tl.int64),
+        tl.cast(dst_pitch, tl.int64),
+        tl.cast(src_win, tl.int64),
+        tl.cast(src_offset, tl.int64),
+        tl.cast(src_pitch, tl.int64),
+        tl.cast(width, tl.int64),
+        tl.cast(height, tl.int64),
+    )
+
+
+@triton.jit
+def put_tile_signal(
+    comm, context, peer, dst_win, dst_offset, dst_pitch, src_win, src_offset, src_pitch, width, height, sig_win,
+    sig_offset, value,
+):  # fmt: skip
+    """``put_tile``, then add ``value`` at ``sig_win+sig_offset`` on ``peer`` (a VA
+    signal: a flag in a registered window) once the tile has landed.
+
+    ``ncclGin::putTileSignal`` if this RCCL has it, else the tile's rows with
+    the signal on the last one, which on the anvil SDMA backend share one
+    in-order queue per peer."""
+    _put_tile_signal(
+        tl.cast(comm, tl.int64),
+        tl.cast(context, tl.int32),
+        tl.cast(peer, tl.int32),
+        tl.cast(dst_win, tl.int64),
+        tl.cast(dst_offset, tl.int64),
+        tl.cast(dst_pitch, tl.int64),
+        tl.cast(src_win, tl.int64),
+        tl.cast(src_offset, tl.int64),
+        tl.cast(src_pitch, tl.int64),
+        tl.cast(width, tl.int64),
+        tl.cast(height, tl.int64),
+        tl.cast(sig_win, tl.int64),
+        tl.cast(sig_offset, tl.int64),
         tl.cast(value, tl.int64),
     )
 

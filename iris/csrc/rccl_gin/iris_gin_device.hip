@@ -104,6 +104,75 @@ __device__ inline void publish_descriptor() { __threadfence_system(); }
 __device__ inline void publish_descriptor() {}
 #endif
 
+
+// Whether this RCCL's ncclGin has putTile: a 2D strided put the backend issues
+// as one copy (anvil SDMA: one SUB_WINDOW_COPY packet). Proposed in
+// docs/conceptual/rccl-gin-sdma-requirements.md, so the signature below is the
+// proposed one; detected rather than keyed on a version, like the timed flush.
+template <typename G, typename = void>
+struct HasPutTile : std::false_type {};
+template <typename G>
+struct HasPutTile<G, std::void_t<decltype(std::declval<G const&>().putTile(
+                         std::declval<ncclTeam>(), int{}, ncclWindow_t{}, size_t{}, size_t{}, ncclWindow_t{}, size_t{},
+                         size_t{}, size_t{}, size_t{}, ncclGin_None{}, ncclGin_None{}, ncclCoopCta{}))>>
+    : std::true_type {};
+
+// Whether this RCCL's ncclGin has putTileSignal: putTile plus a signal the backend
+// queues behind the copy (anvil SDMA: in the same in-order queue, so the signal
+// lands after the tile). Same proposed signature as putTile, with the signal
+// action in place of the remote action.
+template <typename G, typename = void>
+struct HasPutTileSignal : std::false_type {};
+template <typename G>
+struct HasPutTileSignal<G, std::void_t<decltype(std::declval<G const&>().putTileSignal(
+                               std::declval<ncclTeam>(), int{}, ncclWindow_t{}, size_t{}, size_t{}, ncclWindow_t{},
+                               size_t{}, size_t{}, size_t{}, size_t{}, ncclGin_WeakVASignalAdd{}, ncclGin_None{},
+                               ncclCoopCta{}))>> : std::true_type {};
+
+template <typename G>
+__device__ void put_tile_impl(G const& gin, ncclTeam team, int peer, ncclWindow_t dst_win, size_t dst_off,
+                              size_t dst_pitch, ncclWindow_t src_win, size_t src_off, size_t src_pitch, size_t width,
+                              size_t height) {
+  if (width == src_pitch && width == dst_pitch) {
+    // Both sides dense: the tile is one contiguous range.
+    gin.put(team, peer, dst_win, dst_off, src_win, src_off, width * height, ncclGin_None{}, ncclGin_None{},
+            ncclCoopCta{});
+  } else if constexpr (HasPutTile<G>::value) {
+    gin.putTile(team, peer, dst_win, dst_off, dst_pitch, src_win, src_off, src_pitch, width, height, ncclGin_None{},
+                ncclGin_None{}, ncclCoopCta{});
+  } else {
+    // No 2D put in this RCCL: one linear put per row. Correct, but one copy
+    // (on anvil SDMA, one packet and doorbell) per row.
+    for (size_t r = 0; r < height; ++r) {
+      gin.put(team, peer, dst_win, dst_off + r * dst_pitch, src_win, src_off + r * src_pitch, width, ncclGin_None{},
+              ncclGin_None{}, ncclCoopCta{});
+    }
+  }
+}
+
+// putTile + a VA signal: add `signal.value` at (signal.signalWindow,
+// signal.signalOffset) on `peer` once the tile has landed.
+template <typename G>
+__device__ void put_tile_signal_impl(G const& gin, ncclTeam team, int peer, ncclWindow_t dst_win, size_t dst_off,
+                                     size_t dst_pitch, ncclWindow_t src_win, size_t src_off, size_t src_pitch,
+                                     size_t width, size_t height, ncclGin_WeakVASignalAdd signal) {
+  if constexpr (HasPutTileSignal<G>::value) {
+    gin.putTileSignal(team, peer, dst_win, dst_off, dst_pitch, src_win, src_off, src_pitch, width, height, signal,
+                      ncclGin_None{}, ncclCoopCta{});
+  } else if (width == src_pitch && width == dst_pitch) {
+    gin.put(team, peer, dst_win, dst_off, src_win, src_off, width * height, signal, ncclGin_None{}, ncclCoopCta{});
+  } else {
+    // No putTileSignal in this RCCL: the tile without its last row, then the last
+    // row carrying the signal. On anvil SDMA one in-order queue per peer carries
+    // both, so the signal still follows every row.
+    if (height > 1) put_tile_impl(gin, team, peer, dst_win, dst_off, dst_pitch, src_win, src_off, src_pitch, width,
+                                  height - 1);
+    size_t last = height == 0 ? 0 : height - 1;
+    gin.put(team, peer, dst_win, dst_off + last * dst_pitch, src_win, src_off + last * src_pitch,
+            height == 0 ? 0 : width, signal, ncclGin_None{}, ncclCoopCta{});
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -167,6 +236,39 @@ __device__ int32_t iris_gin_put_signal(int64_t comm, int32_t context, int32_t pe
           static_cast<size_t>(src_off), static_cast<size_t>(bytes),
           SignalAdd{static_cast<ncclGinSignal_t>(signal), static_cast<uint64_t>(value)}, ncclGin_None{},
           ncclCoopCta{});
+  publish_descriptor();
+  return 0;
+}
+
+// 2D strided write: `height` rows of `width` bytes, `src_pitch` bytes apart at
+// (src_win, src_off) here and `dst_pitch` bytes apart at (dst_win, dst_off) on
+// world rank `peer`. No signal.
+__device__ int32_t iris_gin_put_tile(int64_t comm, int32_t context, int32_t peer, int64_t dst_win, int64_t dst_off,
+                                     int64_t dst_pitch, int64_t src_win, int64_t src_off, int64_t src_pitch,
+                                     int64_t width, int64_t height) {
+  ncclDevComm const& dc = as_comm(comm);
+  ncclGin gin{dc, context};
+  put_tile_impl(gin, ncclTeamWorld(dc), peer, as_win(dst_win), static_cast<size_t>(dst_off),
+                static_cast<size_t>(dst_pitch), as_win(src_win), static_cast<size_t>(src_off),
+                static_cast<size_t>(src_pitch), static_cast<size_t>(width), static_cast<size_t>(height));
+  publish_descriptor();
+  return 0;
+}
+
+// iris_gin_put_tile, then add `value` at (sig_win, sig_off) on `peer` (a VA
+// signal: a flag in a registered window, such as the Iris heap) after the tile
+// has landed.
+__device__ int32_t iris_gin_put_tile_signal(int64_t comm, int32_t context, int32_t peer, int64_t dst_win,
+                                            int64_t dst_off, int64_t dst_pitch, int64_t src_win, int64_t src_off,
+                                            int64_t src_pitch, int64_t width, int64_t height, int64_t sig_win,
+                                            int64_t sig_off, int64_t value) {
+  ncclDevComm const& dc = as_comm(comm);
+  ncclGin gin{dc, context};
+  put_tile_signal_impl(gin, ncclTeamWorld(dc), peer, as_win(dst_win), static_cast<size_t>(dst_off),
+                       static_cast<size_t>(dst_pitch), as_win(src_win), static_cast<size_t>(src_off),
+                       static_cast<size_t>(src_pitch), static_cast<size_t>(width), static_cast<size_t>(height),
+                       ncclGin_WeakVASignalAdd{as_win(sig_win), static_cast<size_t>(sig_off),
+                                               static_cast<uint64_t>(value)});
   publish_descriptor();
   return 0;
 }
