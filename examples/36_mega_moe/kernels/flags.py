@@ -131,7 +131,7 @@ def _wait_all_kernel(
 class SyncState:
     """Epoch counter, symmetric flags and the diagnostic buffer of one layer instance."""
 
-    def __init__(self, ctx, timeout_us: int = 10_000_000):
+    def __init__(self, ctx, timeout_us: int = 120_000_000):
         self.ctx = ctx
         self.rank, self.world = ctx.get_rank(), ctx.get_num_ranks()
         self.heap_bases = ctx.get_heap_bases()

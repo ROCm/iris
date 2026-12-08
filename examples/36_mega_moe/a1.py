@@ -178,7 +178,7 @@ class A1Layer:
         gemm: str = "torch",
         capturable: bool = False,
         dispatch_programs: int = 16,
-        timeout_us: int = 10_000_000,
+        timeout_us: int = 120_000_000,
         weights=None,
         interleave: bool = True,
         payload: str = "bf16",
@@ -406,6 +406,11 @@ def check_stages(layer, inputs):
         bad += (not res["tile_rows_ok"]) + (not res["tile_ready_ok"])
     res["row_errors"] = bad
     res["stages_ok"] = res["plan_counts_ok"] and bad == 0 and res["rows_received"] == expect_rows
+    # Collective: keep every rank out of its next forward until all ranks have checked. The next call's count
+    # exchange writes into peers' count_mat as soon as it starts, so a fast peer could otherwise overwrite the
+    # count_mat this rank is still comparing (seen as plan_counts_ok False with row_errors 0, then the peers'
+    # next forward timing out on this rank's scatter flag).
+    layer.ctx.barrier()
     return res
 
 
@@ -536,7 +541,7 @@ def parse_args():
     p.add_argument("--golden", action="store_true", help="also report rel-L2 vs the fp32 reference (no rounding)")
     p.add_argument("--heap", type=int, default=0, help="heap size in GiB (default: from the shape)")
     p.add_argument("--seed", type=int, default=1234)
-    p.add_argument("--timeout-us", type=int, default=10_000_000, help="bound of every device spin")
+    p.add_argument("--timeout-us", type=int, default=120_000_000, help="bound of every device spin")
     p.add_argument("--json", default="", help="write rank 0's results here")
     return p.parse_args()
 
