@@ -20,6 +20,8 @@
 set -uo pipefail
 
 NODE=${IRIS_CLUSTER_NODE:?} NNODES=${IRIS_CLUSTER_NNODES:?}
+# Set by node.sh for every node; checked here so a gap names the variable.
+: "${MASTER_ADDR:?set by node.sh}" "${MASTER_PORT:?set by node.sh}"
 GPUS=${IRIS_CLUSTER_GPUS_PER_NODE:-8}
 STEP_TIMEOUT=${IRIS_CLUSTER_STEP_TIMEOUT:-600}
 log() { echo "[node $NODE] $*"; }
