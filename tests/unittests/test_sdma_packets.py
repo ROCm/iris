@@ -3,6 +3,8 @@
 
 # SDMA packet emitters, checked by writing packets into an ordinary buffer (not a queue).
 
+import re
+
 import pytest
 import torch
 import triton
@@ -170,6 +172,23 @@ def _emit_nop(buf, padding_bytes):
     sdma_utils.place_nop_packet(buf, tl.full((), 0, tl.uint64), padding_bytes)
 
 
+@triton.jit
+def _emit_sub_window(buf, src, dst, width, height, src_pitch, dst_pitch):
+    sdma_utils.place_sub_window_copy_packet(
+        buf, tl.full((), 0, tl.uint64), src, dst, width, height, src_pitch, dst_pitch, 3, 4, 5, 6
+    )
+
+
+def test_sub_window_copy_packet():
+    buf = _buffer()
+    dst = ADDR + 0x1000
+    _emit_sub_window[(1,)](buf, ADDR, dst, 256, 64, 1024, 2048)
+    # op 1, sub-op 0x24; src base, x, y, z, pitch - 1, slice pitch; dst likewise; rect width - 1, height - 1, depth
+    src_part = [ADDR & 0xFFFFFFFF, ADDR >> 32, 3, 4, 0, 1023, 0, 0]
+    dst_part = [dst & 0xFFFFFFFF, dst >> 32, 5, 6, 0, 2047, 0, 0]
+    assert _dwords(buf, 21) == [0x24 << 8 | 1] + src_part + dst_part + [255, 63, 0, SENTINEL]
+
+
 def test_copy_linear_packet():
     buf = _buffer()
     dst = ADDR + 0x1000
@@ -191,3 +210,25 @@ def test_nop_packet():
     _emit_nop[(1,)](buf, 5 * 4)
     # op 0, count = dwords - 1 at bits 29:16, then zeros
     assert _dwords(buf, 6) == [4 << 16, 0, 0, 0, 0, SENTINEL]
+
+
+# Performance guard, not a correctness check: each packet must reach the ring as one store instruction. The packet
+# stores are .wt, i.e. volatile, and the AMDGPU backend waits for every volatile store to complete before issuing
+# the next one, so writing a packet dword by dword costs one uncached round trip per dword (~6.7 us for a copy +
+# atomic instead of ~0.04 us). The contents tests above would still pass with per-dword stores.
+@pytest.mark.parametrize(
+    "name, launch",
+    [
+        ("atomic", lambda buf: _emit_atomic[(1,)](buf, ADDR, 3, 5, OP=15, RETURN=True, IS_64_BIT=True)),
+        ("copy_linear", lambda buf: _emit_copy[(1,)](buf, 4096, ADDR, ADDR + 0x1000)),
+        ("poll_regmem", lambda buf: _emit_poll[(1,)](buf, ADDR, 7)),
+        ("sub_window_copy", lambda buf: _emit_sub_window[(1,)](buf, ADDR, ADDR + 0x1000, 256, 64, 1024, 2048)),
+    ],
+)
+def test_packet_is_one_store_instruction(name, launch):
+    amdgcn = launch(_buffer()).asm["amdgcn"]
+    stores = re.findall(r"^\s*((?:global|buffer|flat)_store\w*)", amdgcn, flags=re.MULTILINE)
+    assert len(stores) == 1, (
+        f"the {name} packet is written with {len(stores)} store instructions ({stores}); per-dword .wt stores "
+        "serialize on the uncached ring, build the packet with _packet_dword and write it with _store_packet"
+    )
