@@ -90,8 +90,10 @@ fi
 # directory itself is root-only, so it cannot be checked directly. With no image
 # on the node there is nothing to create from, and the check is skipped.
 docker info >/dev/null 2>&1 || broken "answer (docker info)"
-probe_image=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -m 1 '^iris-cluster:' \
-              || docker images -q | head -n 1)
+# By image ID: an untagged image lists as "iris-cluster:<none>", which docker
+# create rejects as an invalid reference, as if the node were broken.
+probe_image=$(docker images -q --filter reference='iris-cluster:*' | head -n 1)
+[ -n "$probe_image" ] || probe_image=$(docker images -q | head -n 1)
 if [ -n "$probe_image" ]; then
     # The container id on stdout, any message on stderr: a warning printed on
     # success must not end up in the id, or the probe container would be left.
@@ -200,6 +202,11 @@ trap 'cleanup; exit 143' TERM INT
 
 log "image $IMAGE; command: $*"
 run_err=$(mktemp)
+# No core dumps: on a GPU memory fault, ROCm writes each process's GPU memory
+# to gpucore.<pid>.gpu in its working directory, i.e. the checkout, which sits
+# in the runner's home. That is tens of GB per rank (8 ranks once wrote 369 GB)
+# and fills the home. Either setting alone stops it; the fault is still
+# reported and the job still fails.
 # As the invoking user, so whatever the command writes to the checkout belongs
 # to the runner. spur_job_id lets the cluster's epilog reap the container if
 # this script is killed before its trap runs.
@@ -210,6 +217,7 @@ docker run -d --init --name "$NAME" \
     --network host --ipc host --shm-size 64G \
     --device /dev/kfd --device /dev/dri --device /dev/infiniband \
     --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit nofile=1048576:1048576 \
+    --ulimit core=0 -e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
     --security-opt seccomp=unconfined \
     "${ionic_mounts[@]}" \
     -v "$PWD:$PWD" -v "$PWD:/iris_workspace" -w "$PWD" \
