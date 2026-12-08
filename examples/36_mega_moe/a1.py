@@ -13,6 +13,10 @@ CONTRACT.md. Flag protocol: kernels/flags.py, kernels/prepare.py.
 
     torchrun --nproc_per_node=4 a1.py --shape small --tokens 256 --route all --numerics bf16 --replays 1,2,1000
     torchrun --nproc_per_node=4 a1.py --shape dsv4 --tokens 1024 --route uniform --numerics fp8 --gemm triton
+
+``--stage1 fused`` (Variant A2, needs ``--gemm triton``) replaces dispatch -> wait_dispatch -> gemm1 with one
+persistent kernel (kernels/stage1_fused.py): producer programs copy rows and raise per-m-tile flags, consumer
+programs run GEMM1 tiles as soon as their m-tile is complete.
 """
 
 import argparse
@@ -42,6 +46,8 @@ BM = 128
 DEBUG_SYNC = os.environ.get("A1_DEBUG_SYNC") == "1"  # sync + print between stages
 SHAPES = {"small": SMALL, "dsv4": DSV4}
 STAGES = ("fill_quant", "prepare", "dispatch", "wait_dispatch", "gemm1", "gemm2_scatter", "combine")
+STAGES_FUSED = ("fill_quant", "prepare", "stage1", "gemm2_scatter", "combine")
+STAGE1_STAMPS = os.environ.get("A1_STAGE1_STAMPS") == "1"  # per-program s_memrealtime stamps of the fused kernel
 
 
 class Recv:
@@ -144,8 +150,15 @@ class A1Layer:
         weights=None,
         interleave: bool = True,
         payload: str = "bf16",
+        stage1: str = "separate",
+        stage1_opts: dict | None = None,
     ):
         self.interleave = interleave
+        if stage1 not in ("separate", "fused"):
+            raise ValueError(stage1)
+        if stage1 == "fused" and gemm != "triton":
+            raise NotImplementedError("--stage1 fused needs --gemm triton")
+        self.stage1 = stage1
         if payload not in ("bf16", "fp8"):
             raise ValueError(payload)
         if payload == "fp8" and gemm != "triton":
@@ -186,6 +199,12 @@ class A1Layer:
             self.gemm = TritonGemm(self.weights, shape, numerics, self.max_rows, device, self.sync)
         else:
             raise ValueError(gemm)
+        self.s1 = None
+        if stage1 == "fused":
+            from kernels.stage1_fused import Stage1Fused
+
+            opts = {"stamps": STAGE1_STAMPS, **(stage1_opts or {})}
+            self.s1 = Stage1Fused(ctx, self.sync, self.max_tiles, self.gemm, **opts)
         self.hb_host = self.sync.heap_bases.cpu().clone()
         ctx.barrier()  # every rank's buffers exist before any peer writes into them
 
@@ -204,13 +223,17 @@ class A1Layer:
         else:
             xw, xs = x.view(torch.int32), None
         rec.next("prepare")
-        prepare(self.sync, self.plan, self.shape, ids, BM, interleave=self.interleave)
-        rec.next("dispatch")
-        dispatch(self.sync, self.plan, xw, xs, weights, self.recv, programs=self.programs)
-        rec.next("wait_dispatch")
-        wait_dispatch(self.sync, self.programs)
-        rec.next("gemm1")
-        self.gemm.gemm1(self.recv, self.plan, self.h, self.h_scale)
+        prepare(self.sync, self.plan, self.shape, ids, BM, interleave=self.interleave, tile_rows=self.s1 is not None)
+        if self.s1 is not None:
+            rec.next("stage1")
+            self.s1(self.plan, xw, xs, weights, self.recv, self.h, self.h_scale)
+        else:
+            rec.next("dispatch")
+            dispatch(self.sync, self.plan, xw, xs, weights, self.recv, programs=self.programs)
+            rec.next("wait_dispatch")
+            wait_dispatch(self.sync, self.programs)
+            rec.next("gemm1")
+            self.gemm.gemm1(self.recv, self.plan, self.h, self.h_scale)
         rec.next("gemm2_scatter")
         if DEBUG_SYNC:
             n = int(self.plan.num_tiles.item())
@@ -324,6 +347,14 @@ def check_stages(layer, inputs):
         bad += int(((kk[1:] <= kk[:-1]) & same).sum())
     else:
         bad += int(((key[1:] <= key[:-1]) & same_e).sum())
+    if layer.s1 is not None:  # fused stage1: per-tile expected counts and the final TILE_READY values
+        n_t = n_rows // BM
+        per_tile = valid.view(-1, BM).sum(1).int() if n_t else valid.int()
+        tr = layer.plan.tile_rows
+        ready = layer.s1.tile_ready[int(layer.sync.epoch.item()) & 1]
+        res["tile_rows_ok"] = bool(torch.equal(tr[:n_t], per_tile)) and not bool(tr[n_t:].any())
+        res["tile_ready_ok"] = bool(torch.equal(ready, tr))
+        bad += (not res["tile_rows_ok"]) + (not res["tile_ready_ok"])
     res["row_errors"] = bad
     res["stages_ok"] = res["plan_counts_ok"] and bad == 0 and res["rows_received"] == expect_rows
     return res
@@ -430,9 +461,18 @@ def parse_args():
     p.add_argument("--dispatch-programs", type=int, default=16)
     p.add_argument("--no-interleave", action="store_true", help="source-major rows inside expert segments")
     p.add_argument("--payload", choices=("bf16", "fp8"), default="bf16", help="combine payload (GEMM2 output)")
+    p.add_argument("--stage1", choices=("separate", "fused"), default="separate", help="A1 stages or fused A2 stage1")
+    p.add_argument("--producers", default="64", help="fused stage1: producer programs P (comma list sweeps)")
+    p.add_argument("--chunk", type=int, default=64, help="fused stage1: entries per fence + tile-flag publish")
+    p.add_argument("--claim", choices=("xcd", "global"), default="global", help="fused stage1: GEMM work counter")
+    p.add_argument("--s1-rows", type=int, default=0, help="fused stage1: rows per copy block (0: auto)")
+    p.add_argument("--s1-block-w", type=int, default=0, help="fused stage1: int32 columns per copy block (0: auto)")
+    p.add_argument("--fence", choices=("1w", "all"), default="1w", help="fused stage1: fences in one or all waves")
+    p.add_argument("--s1-programs", type=int, default=0, help="fused stage1 grid (default: GEMM1 config)")
     p.add_argument("--ref", choices=("local", "dist", "auto"), default="auto")
     p.add_argument("--heap", type=int, default=0, help="heap size in GiB (default: from the shape)")
     p.add_argument("--seed", type=int, default=1234)
+    p.add_argument("--timeout-us", type=int, default=10_000_000, help="bound of every device spin")
     p.add_argument("--json", default="", help="write rank 0's results here")
     return p.parse_args()
 
@@ -461,8 +501,18 @@ def main():
     replays = [int(r) for r in args.replays.split(",") if r]
     report = []
     ok_all = True
-    for numerics in numerics_list:
-        log(f"building layer {numerics}")
+    producers = [int(p) for p in args.producers.split(",")] if args.stage1 == "fused" else [0]
+    for numerics, n_prod in ((n, p) for n in numerics_list for p in producers):
+        log(f"building layer {numerics} stage1 {args.stage1}" + (f" P={n_prod}" if n_prod else ""))
+        s1_opts = {
+            "producers": n_prod,
+            "chunk": args.chunk,
+            "claim_xcd": args.claim == "xcd",
+            "programs": args.s1_programs,
+            "rows": args.s1_rows,
+            "fence_1w": args.fence == "1w",
+            "block_w": args.s1_block_w,
+        }
         layer = A1Layer(
             ctx,
             shape,
@@ -473,6 +523,9 @@ def main():
             args.dispatch_programs,
             interleave=not args.no_interleave,
             payload=args.payload,
+            stage1=args.stage1,
+            stage1_opts=s1_opts if args.stage1 == "fused" else None,
+            timeout_us=args.timeout_us,
         )
         log("layer ready")
         cache = {}
@@ -483,7 +536,14 @@ def main():
             out = layer.forward(x, w, ids)
             torch.cuda.synchronize()
             layer.sync.check()
-            row = {"numerics": numerics, "route": route, "rank": rank}
+            row = {"numerics": numerics, "route": route, "rank": rank, "stage1": args.stage1}
+            if layer.s1 is not None:
+                row["P"] = n_prod
+                row["claim"], row["chunk"] = args.claim, args.chunk
+                row["copy"] = f"{args.s1_rows}x{args.s1_block_w}/{args.fence}"
+                if os.environ.get("A1_STAGE1_TIMING_ONLY"):
+                    row["s1_dbg"] = int(os.environ["A1_STAGE1_TIMING_ONLY"])
+                row["s1_resources"] = layer.s1.resources
             log(f"{route}: stage checks")
             row.update(check_stages(layer, inputs))
             log(f"{route}: reference ({ref_mode})")
@@ -493,6 +553,8 @@ def main():
             row["ok"] = row["stages_ok"] and row["out_rel_l2"] <= tolerance(numerics, args.payload)
             if args.iters:
                 row["stage_ms"] = time_stages(layer, x, w, ids, args.iters)
+                if layer.s1 is not None and layer.s1.stamps is not None:
+                    row["s1_stamps"] = layer.s1.stamp_summary()
             if replays:
                 log(f"{route}: graph")
                 row["graph"] = run_graph(

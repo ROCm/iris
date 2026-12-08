@@ -45,6 +45,25 @@ def _gemm_backends():
     return backends
 
 
+def _stage1_variants():
+    """(gemm, stage1) pairs: the fused stage1 (A2) needs the triton GEMMs."""
+    out = [(g, "separate") for g in _gemm_backends()]
+    if "triton" in _gemm_backends():
+        out.append(("triton", "fused"))
+    return out
+
+
+# small P and chunk so that every producer copies several chunks for several destinations
+FUSED_OPTS = {"producers": 8, "chunk": 16}
+
+
+def _layer(ctx, tokens, numerics, gemm, stage1, **kw):
+    opts = FUSED_OPTS if stage1 == "fused" else None
+    return a1.A1Layer(
+        ctx, SMALL, max(tokens), numerics, gemm=gemm, capturable=True, stage1=stage1, stage1_opts=opts, **kw
+    )
+
+
 def test_quant_matches_reference(ctx):
     """The prepare-side fp8 quant is bit-identical to common.reference.quant_fp8_rowwise."""
     device = ctx.get_device()
@@ -61,12 +80,12 @@ def test_quant_matches_reference(ctx):
     assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
 
 
-@pytest.mark.parametrize("gemm", _gemm_backends())
+@pytest.mark.parametrize("gemm,stage1", _stage1_variants())
 @pytest.mark.parametrize("numerics", ["bf16", "fp8"])
-def test_layer_all_routes(ctx, gemm, numerics):
+def test_layer_all_routes(ctx, gemm, stage1, numerics):
     rank, world, device = ctx.get_rank(), ctx.get_num_ranks(), ctx.get_device()
     tokens = tokens_per_rank(world, list(TOKENS[:world]))
-    layer = a1.A1Layer(ctx, SMALL, max(tokens), numerics, gemm=gemm, capturable=True)
+    layer = _layer(ctx, tokens, numerics, gemm, stage1)
     cache = {}
     for route in ROUTES:
         inputs = a1.all_inputs(SMALL, world, tokens, route, 1234, device)
@@ -83,14 +102,15 @@ def test_layer_all_routes(ctx, gemm, numerics):
     ctx.barrier()
 
 
+@pytest.mark.parametrize("stage1", ["separate", "fused"])
 @pytest.mark.parametrize("numerics", ["bf16", "fp8"])
-def test_layer_fp8_payload(ctx, numerics):
+def test_layer_fp8_payload(ctx, numerics, stage1):
     """fp8 combine payload (one scale per 128 columns): matches the reference that models the same quantization."""
     if "triton" not in _gemm_backends():
         pytest.skip("fp8 payload needs the triton GEMMs")
     rank, world, device = ctx.get_rank(), ctx.get_num_ranks(), ctx.get_device()
     tokens = tokens_per_rank(world, list(TOKENS[:world]))
-    layer = a1.A1Layer(ctx, SMALL, max(tokens), numerics, gemm="triton", capturable=True, payload="fp8")
+    layer = _layer(ctx, tokens, numerics, "triton", stage1, payload="fp8")
     cache = {}
     for route in ROUTES:
         inputs = a1.all_inputs(SMALL, world, tokens, route, 1234, device)
@@ -108,15 +128,41 @@ def test_layer_fp8_payload(ctx, numerics):
     ctx.barrier()
 
 
-@pytest.mark.parametrize("gemm", _gemm_backends())
-def test_graph_replay_changing_routing(ctx, gemm):
+@pytest.mark.parametrize("gemm,stage1", _stage1_variants())
+def test_graph_replay_changing_routing(ctx, gemm, stage1):
     """Capture once, replay with three routings in rotation; no memset of flags between replays."""
     rank, world = ctx.get_rank(), ctx.get_num_ranks()
     tokens = tokens_per_rank(world, list(TOKENS[:world]))
-    layer = a1.A1Layer(ctx, SMALL, max(tokens), "bf16", gemm=gemm, capturable=True)
+    layer = _layer(ctx, tokens, "bf16", gemm, stage1)
     res = a1.run_graph(layer, SMALL, tokens, "rank-mixed-skew", a1.TOL["bf16"], [1, 2, 50], 1234, "local", {})
     for n in (1, 2, 50):
         assert res[n]["fails"] == 0, res
+    del layer
+    ctx.barrier()
+
+
+@pytest.mark.parametrize("numerics", ["bf16", "fp8"])
+def test_fused_graph_replay_routes(ctx, numerics):
+    """Fused stage1 under graph replay, every routing mode in rotation (the TILE_READY parity alternates)."""
+    if "triton" not in _gemm_backends():
+        pytest.skip("fused stage1 needs the triton GEMMs")
+    rank, world, device = ctx.get_rank(), ctx.get_num_ranks(), ctx.get_device()
+    tokens = tokens_per_rank(world, list(TOKENS[:world]))
+    layer = _layer(ctx, tokens, numerics, "triton", "fused")
+    sets = [a1.all_inputs(SMALL, world, tokens, r, 1234, device)[rank] for r in ROUTES]
+    refs = [ref.reference_local(*st, SMALL, numerics, cache={}).out for st in sets]
+    xs, ws, ids_s = (t.clone() for t in sets[0])
+    out = torch.empty((tokens[rank], SMALL.hidden), dtype=torch.bfloat16, device=device)
+    graph = a1.capture_graph(lambda lay=layer: lay.forward(xs, ws, ids_s, out=out))
+    for i in range(3 * len(sets) + 1):  # odd count: both parities see every route
+        j = i % len(sets)
+        xs.copy_(sets[j][0])
+        ws.copy_(sets[j][1])
+        ids_s.copy_(sets[j][2])
+        graph.replay()
+        torch.cuda.synchronize()
+        assert ref.rel_l2(out, refs[j]) <= a1.TOL[numerics], (i, ROUTES[j])
+    layer.sync.check()
     del layer
     ctx.barrier()
 

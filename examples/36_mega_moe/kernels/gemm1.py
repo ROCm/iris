@@ -87,6 +87,94 @@ def _xcd_remap(it, pid, grid, NUM_XCDS: tl.constexpr):
 
 
 @triton.jit
+def gemm1_tile(
+    x_ptr,
+    x_scale_ptr,
+    w1_ptr,
+    w1_scale_ptr,
+    h_ptr,
+    amax_ptr,
+    expert,
+    pid_m,
+    pid_n,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    limit,
+    FP8: tl.constexpr,
+    CLAMP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    FUSED_DOT: tl.constexpr,
+):
+    """One (m-tile, n-tile) of GEMM1 + SwiGLU for local expert ``expert`` (shared with kernels/stage1_fused.py)."""
+    n_tiles_n: tl.constexpr = I // BLOCK_N
+    offs_bm = tl.arange(0, BLOCK_M)
+    offs_bn = tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    # w1 row of output column c (gate); up is +GU_GROUP.
+    w_row_g = (offs_bn // 16) * 32 + offs_bn % 16
+    expert = expert.to(tl.int64)
+    rows = pid_m.to(tl.int64) * BLOCK_M + offs_bm
+    col0 = pid_n * BLOCK_N
+    wrow_g = expert * (2 * I) + (col0 // 16) * 32 + w_row_g  # [BLOCK_N]
+
+    a_ptrs = x_ptr + rows[:, None] * H + offs_k[None, :]
+    if FUSED_DOT:
+        # rows 2*col0 .. 2*col0 + 2*BLOCK_N of the interleaved w1: gate/up groups of 16
+        offs_b2 = tl.arange(0, 2 * BLOCK_N)
+        wrow = expert * (2 * I) + 2 * col0 + offs_b2
+        b_ptrs = w1_ptr + wrow[None, :] * H + offs_k[:, None]
+        acc = tl.zeros((BLOCK_M, 2 * BLOCK_N), dtype=tl.float32)
+        for _k in range(0, H // BLOCK_K):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            acc = tl.dot(a, b, acc)
+            a_ptrs += BLOCK_K
+            b_ptrs += BLOCK_K
+        if FP8:
+            xs = tl.load(x_scale_ptr + rows)
+            ws = tl.load(w1_scale_ptr + wrow)
+            acc = acc * xs[:, None] * ws[None, :]
+        acc4 = tl.reshape(acc, (BLOCK_M, BLOCK_N // 16, 2, 16))
+        acc_g, acc_u = tl.split(tl.permute(acc4, (0, 1, 3, 2)))
+        acc_g = tl.reshape(acc_g, (BLOCK_M, BLOCK_N))
+        acc_u = tl.reshape(acc_u, (BLOCK_M, BLOCK_N))
+    else:
+        bg_ptrs = w1_ptr + wrow_g[None, :] * H + offs_k[:, None]
+        bu_ptrs = bg_ptrs + 16 * H
+        acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for _k in range(0, H // BLOCK_K):
+            a = tl.load(a_ptrs)
+            bg = tl.load(bg_ptrs)
+            bu = tl.load(bu_ptrs)
+            acc_g = tl.dot(a, bg, acc_g)
+            acc_u = tl.dot(a, bu, acc_u)
+            a_ptrs += BLOCK_K
+            bg_ptrs += BLOCK_K
+            bu_ptrs += BLOCK_K
+        if FP8:
+            xs = tl.load(x_scale_ptr + rows)
+            wsg = tl.load(w1_scale_ptr + wrow_g)
+            wsu = tl.load(w1_scale_ptr + wrow_g + 16)
+            acc_g = acc_g * xs[:, None] * wsg[None, :]
+            acc_u = acc_u * xs[:, None] * wsu[None, :]
+    if CLAMP:
+        acc_g = tl.minimum(acc_g, limit)
+        acc_u = tl.minimum(tl.maximum(acc_u, -limit), limit)
+    h = acc_g * tl.sigmoid(acc_g) * acc_u
+
+    cols = col0 + offs_bn
+    h_out = h.to(h_ptr.dtype.element_ty)
+    tl.store(h_ptr + rows[:, None] * I + cols[None, :], h_out)
+    if FP8:
+        # amax of what quant_h will read (the bf16-rounded h)
+        amax = tl.max(tl.abs(h_out.to(tl.float32)), axis=1)
+        tl.store(amax_ptr + rows * n_tiles_n + pid_n, amax)
+
+
+@triton.jit
 def _gemm1_kernel(
     x_ptr,
     x_scale_ptr,
@@ -115,74 +203,31 @@ def _gemm1_kernel(
     total = num_tiles * n_tiles_n
     n_iter = tl.cdiv(total, grid)
 
-    offs_bm = tl.arange(0, BLOCK_M)
-    offs_bn = tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-    # w1 row of output column c (gate); up is +GU_GROUP.
-    w_row_g = (offs_bn // 16) * 32 + offs_bn % 16
-
     for it in range(0, n_iter):
         w = _xcd_remap(it, pid, grid, NUM_XCDS)
         if w < total:
             pid_m, pid_n = _work_to_tile(w, num_tiles, n_tiles_n, GROUP_M)
-            expert = tl.load(tile_expert_ptr + pid_m).to(tl.int64)
-            rows = pid_m.to(tl.int64) * BLOCK_M + offs_bm
-            col0 = pid_n * BLOCK_N
-            wrow_g = expert * (2 * I) + (col0 // 16) * 32 + w_row_g  # [BLOCK_N]
-
-            a_ptrs = x_ptr + rows[:, None] * H + offs_k[None, :]
-            if FUSED_DOT:
-                # rows 2*col0 .. 2*col0 + 2*BLOCK_N of the interleaved w1: gate/up groups of 16
-                offs_b2 = tl.arange(0, 2 * BLOCK_N)
-                wrow = expert * (2 * I) + 2 * col0 + offs_b2
-                b_ptrs = w1_ptr + wrow[None, :] * H + offs_k[:, None]
-                acc = tl.zeros((BLOCK_M, 2 * BLOCK_N), dtype=tl.float32)
-                for _k in range(0, H // BLOCK_K):
-                    a = tl.load(a_ptrs)
-                    b = tl.load(b_ptrs)
-                    acc = tl.dot(a, b, acc)
-                    a_ptrs += BLOCK_K
-                    b_ptrs += BLOCK_K
-                if FP8:
-                    xs = tl.load(x_scale_ptr + rows)
-                    ws = tl.load(w1_scale_ptr + wrow)
-                    acc = acc * xs[:, None] * ws[None, :]
-                acc4 = tl.reshape(acc, (BLOCK_M, BLOCK_N // 16, 2, 16))
-                acc_g, acc_u = tl.split(tl.permute(acc4, (0, 1, 3, 2)))
-                acc_g = tl.reshape(acc_g, (BLOCK_M, BLOCK_N))
-                acc_u = tl.reshape(acc_u, (BLOCK_M, BLOCK_N))
-            else:
-                bg_ptrs = w1_ptr + wrow_g[None, :] * H + offs_k[:, None]
-                bu_ptrs = bg_ptrs + 16 * H
-                acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-                acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-                for _k in range(0, H // BLOCK_K):
-                    a = tl.load(a_ptrs)
-                    bg = tl.load(bg_ptrs)
-                    bu = tl.load(bu_ptrs)
-                    acc_g = tl.dot(a, bg, acc_g)
-                    acc_u = tl.dot(a, bu, acc_u)
-                    a_ptrs += BLOCK_K
-                    bg_ptrs += BLOCK_K
-                    bu_ptrs += BLOCK_K
-                if FP8:
-                    xs = tl.load(x_scale_ptr + rows)
-                    wsg = tl.load(w1_scale_ptr + wrow_g)
-                    wsu = tl.load(w1_scale_ptr + wrow_g + 16)
-                    acc_g = acc_g * xs[:, None] * wsg[None, :]
-                    acc_u = acc_u * xs[:, None] * wsu[None, :]
-            if CLAMP:
-                acc_g = tl.minimum(acc_g, limit)
-                acc_u = tl.minimum(tl.maximum(acc_u, -limit), limit)
-            h = acc_g * tl.sigmoid(acc_g) * acc_u
-
-            cols = col0 + offs_bn
-            h_out = h.to(h_ptr.dtype.element_ty)
-            tl.store(h_ptr + rows[:, None] * I + cols[None, :], h_out)
-            if FP8:
-                # amax of what quant_h will read (the bf16-rounded h)
-                amax = tl.max(tl.abs(h_out.to(tl.float32)), axis=1)
-                tl.store(amax_ptr + rows * n_tiles_n + pid_n, amax)
+            expert = tl.load(tile_expert_ptr + pid_m)
+            gemm1_tile(
+                x_ptr,
+                x_scale_ptr,
+                w1_ptr,
+                w1_scale_ptr,
+                h_ptr,
+                amax_ptr,
+                expert,
+                pid_m,
+                pid_n,
+                H,
+                I,
+                limit,
+                FP8,
+                CLAMP,
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                FUSED_DOT,
+            )
 
 
 @triton.jit

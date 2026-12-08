@@ -46,3 +46,17 @@ Kernel boundaries order local work only. Cross-rank points: counts → plan; pla
 dispatch done → GEMM1; GEMM2 scatter done → combine. Every in-kernel flag that publishes data uses
 `cta_release_fence` / `cta_acquire_fence` (probes/RESULTS.md, "P2 finding"); flags carry an epoch and are
 compared by equality, so graph replays need no memset.
+
+## Sync in A2 (`--stage1 fused`, `kernels/stage1_fused.py`)
+dispatch ‖ GEMM1 in one persistent kernel; the dispatch-done barrier is replaced by per-m-tile counters.
+
+| buffer | shape / dtype | meaning |
+|---|---|---|
+| `tile_rows` (plan) | `[MAX_TILES]` int32, local | valid (non-pad) rows of m-tile `t` on this rank; 0 past the last tile |
+| `TILE_READY` | `[2, MAX_TILES]` int32, symmetric | rows of m-tile `t` that have landed; slot `epoch & 1` is this call's |
+
+A source adds its rows of tile `t` to `TILE_READY[epoch & 1][t]` on the destination (release, system scope, after
+`cta_release_fence`, one add per chunk of rows and tile). GEMM1 of tile `t` starts when the counter equals
+`tile_rows[t]` (then `cta_acquire_fence`). Each call zeroes the other parity's slot locally; see the module
+docstring for why no peer can write it until the next call.
+

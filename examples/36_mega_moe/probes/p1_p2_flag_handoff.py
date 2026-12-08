@@ -29,7 +29,9 @@ import triton
 import triton.language as tl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import _probe_util as pu  # noqa: E402
+from kernels.flags import cta_acquire_fence_1w, cta_release_fence_1w  # noqa: E402
 
 import iris  # noqa: E402
 
@@ -72,8 +74,10 @@ def handoff_kernel(
     TIMEOUT_TICKS: tl.constexpr,
     ACQ: tl.constexpr,
     REL: tl.constexpr,
-    PROD_FENCE: tl.constexpr,  # 0 none, 1 all-wave "buffer_wbl2 + s_waitcnt vmcnt(0)", 2 all-wave vmcnt(0) only
-    CONS_FENCE: tl.constexpr,
+    PROD_FENCE: tl.constexpr,  # 0 none, 1 all-wave "buffer_wbl2 + s_waitcnt vmcnt(0)", 2 all-wave vmcnt(0) only,
+    # 3 kernels.flags.cta_release_fence_1w (all-wave vmcnt(0), barrier, one-wave wbl2 + vmcnt(0), barrier)
+    CONS_FENCE: tl.constexpr,  # 0 none, 1 cta_acquire_fence, 2 kernels.flags.cta_acquire_fence_1w
+    NUM_THREADS: tl.constexpr,
     DELAY: tl.constexpr,  # control: s_sleep instead of a fence, producer side
     STORE_CM: tl.constexpr,  # cache modifier of the payload stores (None or ".wt")
 ):
@@ -99,6 +103,8 @@ def handoff_kernel(
                 )
                 if PROD_FENCE == 1:
                     pu.cta_release_fence()
+                if PROD_FENCE == 3:
+                    cta_release_fence_1w(NUM_THREADS)
                 if PROD_FENCE == 2:
                     pu._all_lanes_asm("s_waitcnt vmcnt(0)")
                     tl.debug_barrier()
@@ -112,8 +118,10 @@ def handoff_kernel(
             t0 = pu.read_realtime()
             last, ok = _spin(flag_ptr + c, e, ok, t0, TIMEOUT_TICKS, ACQ, False)
             if ok:
-                if CONS_FENCE:
+                if CONS_FENCE == 1:
                     pu.cta_acquire_fence()
+                if CONS_FENCE == 2:
+                    cta_acquire_fence_1w(NUM_THREADS)
                 vals = tl.load(slot_ptr + c * ROW + offs, mask=mask, other=0)
                 expected = (e << 11) | offs
                 bad = (vals != expected) & mask
@@ -167,8 +175,9 @@ def run(
             TIMEOUT_TICKS=timeout_us * pu.TICKS_PER_US,
             ACQ="relaxed" if sem == "relaxed" else "acquire",
             REL="relaxed" if sem == "relaxed" else "release",
-            PROD_FENCE={"prod": 1, "both": 1, "prod_wait": 2, "wt": 2}.get(fix, 0),
-            CONS_FENCE=fix in ("cons", "both"),
+            PROD_FENCE={"prod": 1, "both": 1, "prod_wait": 2, "wt": 2, "prod1w": 3, "both1w": 3}.get(fix, 0),
+            CONS_FENCE={"cons": 1, "both": 1, "both1w": 2}.get(fix, 0),
+            NUM_THREADS=64 * num_warps,
             DELAY=fix == "delay",
             STORE_CM=".wt" if fix == "wt" else None,
             num_warps=num_warps,
@@ -211,7 +220,11 @@ def main():
     p.add_argument("--channels", type=int, default=16)
     p.add_argument("--sem", choices=["release_acquire", "relaxed", "both"], default="both")
     p.add_argument("--timeout_us", type=int, default=5_000_000)
-    p.add_argument("--fix", choices=["none", "prod", "prod_wait", "cons", "both", "delay", "wt"], default="both")
+    p.add_argument(
+        "--fix",
+        choices=["none", "prod", "prod_wait", "cons", "both", "delay", "wt", "prod1w", "both1w"],
+        default="both",
+    )
     p.add_argument("--num_warps", type=int, default=4)
     p.add_argument("--dump_isa", type=str, default=None, help="write rank 0's AMDGCN to this path")
     a = p.parse_args()

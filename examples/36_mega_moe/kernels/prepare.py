@@ -121,10 +121,15 @@ class Plan:
         self.dst_start = torch.zeros(world + 1, dtype=torch.int32, device=device)
         self.tile_expert = torch.full((max_tiles,), -1, dtype=torch.int32, device=device)
         self.num_tiles = torch.zeros(1, dtype=torch.int32, device=device)
+        # valid (non-pad) rows of each m-tile on this rank; filled by prepare(..., tile_rows=True) (fused stage1)
+        self.tile_rows = torch.zeros(max_tiles, dtype=torch.int32, device=device)
 
 
-def prepare(sync, plan: Plan, shape, ids: torch.Tensor, bm: int, interleave: bool = True):
+def prepare(sync, plan: Plan, shape, ids: torch.Tensor, bm: int, interleave: bool = True, tile_rows: bool = False):
     """Steps 2-4 above (quant is separate: :func:`quant_fp8`). ``ids``: [T, K] int32 global expert ids.
+
+    ``tile_rows``: also fill ``plan.tile_rows`` (valid rows per m-tile on this rank, 0 past the last tile): the
+    value every m-tile's ``TILE_READY`` counter reaches in the fused stage1 (pad rows are never sent).
 
     ``interleave``: inside an expert segment, rows go round-robin over sources (round i holds the i-th row of every
     source that has one, in source order) instead of source-major. Then every GEMM2 tile sends rows to all sources
@@ -185,3 +190,8 @@ def prepare(sync, plan: Plan, shape, ids: torch.Tensor, bm: int, interleave: boo
     te = torch.searchsorted(tiles_end, t, right=True)
     plan.tile_expert.copy_(torch.where(te < L, te, -1))
     plan.num_tiles.copy_(tiles_end[-1:])
+    if tile_rows:
+        tec = te.clamp(max=L - 1)
+        first_tile = (tiles_end - padded[rank] // bm)[tec]
+        left = rows[rank][tec] - (t - first_tile) * bm
+        plan.tile_rows.copy_(torch.where(te < L, left.clamp(0, bm), 0))
