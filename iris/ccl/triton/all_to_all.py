@@ -92,8 +92,8 @@ def persistent_all_to_all(
         rn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
         # Pre-compute base offsets for better memory access patterns and vectorization
-        input_base_m = rm[:, None] * stride_in_m
-        output_base_m = rm[:, None] * stride_out_m
+        input_base_m = rm[:, None].to(tl.int64) * stride_in_m
+        output_base_m = rm[:, None].to(tl.int64) * stride_out_m
         input_base_n = rn[None, :] * stride_in_n
         output_base_n = rn[None, :] * stride_out_n
 
