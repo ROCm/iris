@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# iris-ci-isolate: checks heap offsets are symmetric across ranks, which only
+# holds when every rank starts from a fresh symmetric heap.
 
 """
 Simple test to check if imported tensor offsets are symmetric across ranks.

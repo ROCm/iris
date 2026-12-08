@@ -19,6 +19,10 @@
 # line of the form
 #   # iris-ci-env: KEY=VALUE [KEY=VALUE ...]
 # and they are set for that file's run only. Only KEY=VALUE words are accepted.
+#
+# tests/unittests files run in one pytest session per rank count, except files
+# with iris-ci-env or a line starting with '# iris-ci-isolate', which run in a
+# process of their own (as do the files in every other test directory).
 
 set -e
 
@@ -90,20 +94,41 @@ EXIT_CODE=0
     echo \"Installing iris using method: $INSTALL_METHOD\"
     $INSTALL_CMD
     
-    # Run tests in the specified directory
+    # Sort the files: unittests share one pytest session per rank count, since
+    # starting torchrun and initializing every rank per file costs about a
+    # third of the run. Files that set iris-ci-env, or carry an
+    # '# iris-ci-isolate' line (they need a fresh process, e.g. a fresh
+    # symmetric heap), still run on their own, as does every file elsewhere.
+    batch=()
+    single=()
     for test_file in tests/$TEST_DIR/test_*.py; do
-        if [ -f \"\$test_file\" ]; then
-            echo \"Testing: \$test_file with $NUM_RANKS ranks (install: $INSTALL_METHOD)\"
-            file_env=\$(sed -n 's/^# iris-ci-env: *//p' \"\$test_file\" | tr '\\n' ' ')
-            for kv in \$file_env; do
-                if ! [[ \"\$kv\" =~ ^[A-Z_][A-Z0-9_]*=[A-Za-z0-9_.,:/=-]*$ ]]; then
-                    echo \"[ERROR] \$test_file: bad iris-ci-env entry '\$kv'\"; exit 1
-                fi
-            done
-            if [ -n \"\$file_env\" ]; then echo \"  with \$file_env (iris-ci-env)\"; fi
-            env \$file_env torchrun --rdzv-backend=c10d --rdzv-endpoint=localhost:0 --nnodes=1 --nproc_per_node=$NUM_RANKS tests/run_tests_distributed.py \"\$test_file\" -v --tb=short --durations=10
+        [ -f \"\$test_file\" ] || continue
+        file_env=\$(sed -n 's/^# iris-ci-env: *//p' \"\$test_file\" | tr '\\n' ' ')
+        for kv in \$file_env; do
+            if ! [[ \"\$kv\" =~ ^[A-Z_][A-Z0-9_]*=[A-Za-z0-9_.,:/=-]*$ ]]; then
+                echo \"[ERROR] \$test_file: bad iris-ci-env entry '\$kv'\"; exit 1
+            fi
+        done
+        if [ \"$TEST_DIR\" = unittests ] && [ -z \"\$file_env\" ] && ! grep -q '^# iris-ci-isolate' \"\$test_file\"; then
+            batch+=(\"\$test_file\")
+        else
+            single+=(\"\$test_file\")
         fi
     done
+
+    # Run everything and fail at the end, so one failure does not hide others.
+    status=0
+    if [ \${#batch[@]} -gt 0 ]; then
+        echo \"Testing: \${#batch[@]} files in one session with $NUM_RANKS ranks (install: $INSTALL_METHOD)\"
+        torchrun --rdzv-backend=c10d --rdzv-endpoint=localhost:0 --nnodes=1 --nproc_per_node=$NUM_RANKS tests/run_tests_distributed.py \"\${batch[@]}\" -v --tb=short --durations=10 || status=1
+    fi
+    for test_file in \"\${single[@]}\"; do
+        echo \"Testing: \$test_file with $NUM_RANKS ranks (install: $INSTALL_METHOD)\"
+        file_env=\$(sed -n 's/^# iris-ci-env: *//p' \"\$test_file\" | tr '\\n' ' ')
+        if [ -n \"\$file_env\" ]; then echo \"  with \$file_env (iris-ci-env)\"; fi
+        env \$file_env torchrun --rdzv-backend=c10d --rdzv-endpoint=localhost:0 --nnodes=1 --nproc_per_node=$NUM_RANKS tests/run_tests_distributed.py \"\$test_file\" -v --tb=short --durations=10 || status=1
+    done
+    exit \$status
 " || { EXIT_CODE=$?; }
 
 # GPU cleanup is now handled by workflow-level release_gpus.sh step
