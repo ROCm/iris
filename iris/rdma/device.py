@@ -152,7 +152,6 @@ def flush(rdma_ctx, context, BACKEND: tl.constexpr):
         rccl_gin.flush(tl.load(rdma_ctx), context)
 
 
-
 @triton.jit
 def put_tile_signal(
     from_ptr,

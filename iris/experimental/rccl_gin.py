@@ -266,7 +266,9 @@ def _build_key(rccl_home: str, rocm_path: str, arch: str) -> str:
             f = Path(rccl_home) / d / header
             if f.exists():
                 h.update(f.read_bytes())
-    h.update(f"{os.path.realpath(rccl_home)}|{os.path.realpath(rocm_path)}|{arch}|{_store_b128()}|{_anvil_sdma()}".encode())
+    h.update(
+        f"{os.path.realpath(rccl_home)}|{os.path.realpath(rocm_path)}|{arch}|{_store_b128()}|{_anvil_sdma()}".encode()
+    )
     return h.hexdigest()[:16]
 
 
@@ -417,7 +419,9 @@ _put_signal = _extern("iris_gin_put_signal", [_i64, _i32, _i32, _i64, _i64, _i64
 _put_tile = _extern("iris_gin_put_tile", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64], _i32)
 _flush = _extern("iris_gin_flush", [_i64, _i32], _i32)
 _put_tile_signal = _extern(
-    "iris_gin_put_tile_signal", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64], _i32
+    "iris_gin_put_tile_signal",
+    [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64],
+    _i32,
 )
 _flush_timeout = _extern("iris_gin_flush_timeout", [_i64, _i32, _i64], _i32)
 _read_signal = _extern("iris_gin_read_signal", [_i64, _i32, _i32], _i64)
