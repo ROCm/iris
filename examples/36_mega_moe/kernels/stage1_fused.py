@@ -41,11 +41,13 @@ Deadlock freedom: producers never wait, so with every program resident (``grid <
 compiled kernel's occupancy and LDS, probes/RESULTS.md P3) every consumer's wait ends. A peer's producers run
 after its count exchange, which needs nothing from this rank's stage1. Every spin is bounded (``flags.spin_eq``).
 
-fp8: GEMM1 writes bf16 h + partial amaxes; ``gemm1.quant_h`` runs after the kernel (two-pass requant, gemm1.py).
+fp8 / w4: GEMM1 writes bf16 h + partial amaxes; ``gemm1.quant_h`` runs after the kernel (two-pass requant, gemm1.py).
+a8w4: the producers copy the E8M0 scale bytes of each row with it; GEMM1 requantizes h per 1x32 in its epilogue.
 """
 
 import os
 import re
+from dataclasses import replace
 
 import torch
 import triton
@@ -55,7 +57,8 @@ import iris
 from iris.device.utils import read_realtime
 
 from .flags import cta_acquire_fence, cta_acquire_fence_1w, cta_release_fence, cta_release_fence_1w, spin_eq
-from .gemm1 import BM, GU_GROUP, _work_to_tile, gemm1_tile, num_cus, num_xcds, quant_h
+from .dispatch import copy_scales, scale_mode
+from .gemm1 import BM, GU_GROUP, QM_A8W4, QM_BF16, QM_FP8, QM_W4, _work_to_tile, gemm1_tile, num_cus, num_xcds, quant_h
 
 SITE_TILE_READY = tl.constexpr(4)
 STAMP_WORDS = 8  # per program: ticket, is_producer, t_start, t_copy_done, t_end, chunks, work units, wait ticks
@@ -119,7 +122,9 @@ def _copy_chunk(
     CHUNK: tl.constexpr,
     R: tl.constexpr,
     BLOCK_W: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
+    SCALE_MODE: tl.constexpr,
+    S_ROW: tl.constexpr,
+    S_BLOCK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     DBG: tl.constexpr,
     FENCE_1W: tl.constexpr,
@@ -140,8 +145,7 @@ def _copy_chunk(
             iris.store(recv_x + row[:, None] * W_ROW + cols[None, :], v, rank, d, heap_bases, mask=mm)
         iris.store(recv_src + row, rank * 16777216 + pos, rank, d, heap_bases, mask=m)
         iris.store(recv_weight + row, tl.load(w_ptr + pos, mask=m), rank, d, heap_bases, mask=m)
-        if HAS_SCALE:
-            iris.store(recv_scale + row, tl.load(xs_ptr + tok, mask=m), rank, d, heap_bases, mask=m)
+        copy_scales(xs_ptr, recv_scale, tok, row, m, rank, d, heap_bases, SCALE_MODE, S_ROW, S_BLOCK)
     # rows of this chunk per destination m-tile; one atomic per distinct tile (its first entry in the chunk)
     ci = tl.arange(0, CHUNK)
     cm = first + ci < n
@@ -162,18 +166,19 @@ def _copy_chunk(
 def _stage1_kernel(
     # producer side (this rank's entries)
     xw_ptr,  # [T, W_ROW] int32 view of the (quantized) rows
-    xs_ptr,  # [T] fp32 row scales (fp8 only)
+    xs_ptr,  # [T] fp32 row scales (fp8, w4) or [T, S_ROW] int32 view of E8M0 bytes (a8w4)
     w_ptr,  # [T * K] fp32 routing weights
     perm_ptr,
     dst_row_ptr,
     dst_start_ptr,
     recv_xw,  # recv_x, int32 view (symmetric)
-    recv_scale,
+    recv_scale,  # copy target: fp32 [MAX_ROWS] or int32 [MAX_ROWS, S_ROW] (symmetric)
     recv_src,
     recv_weight,
     tile_ready,  # [2, MAX_TILES] int32 (symmetric)
     # consumer side (this rank's receive buffers)
     x_ptr,  # recv_x as bf16 / fp8
+    x_scale_ptr,  # recv_scale as GEMM1 reads it: fp32 [MAX_ROWS] or uint8 E8M0 [MAX_ROWS, H / 32]
     w1_ptr,
     w1_scale_ptr,
     tile_expert_ptr,
@@ -197,10 +202,12 @@ def _stage1_kernel(
     CHUNK: tl.constexpr,
     R: tl.constexpr,
     BLOCK_W: tl.constexpr,
-    HAS_SCALE: tl.constexpr,
+    SCALE_MODE: tl.constexpr,
+    S_ROW: tl.constexpr,
+    S_BLOCK: tl.constexpr,
     H: tl.constexpr,
     I: tl.constexpr,
-    FP8: tl.constexpr,
+    QM: tl.constexpr,
     CLAMP: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -208,6 +215,7 @@ def _stage1_kernel(
     GROUP_M: tl.constexpr,
     NUM_XCDS: tl.constexpr,
     FUSED_DOT: tl.constexpr,
+    SWZ: tl.constexpr,
     CLAIM_XCD: tl.constexpr,
     TIMEOUT: tl.constexpr,
     STAMPS: tl.constexpr,
@@ -268,7 +276,9 @@ def _stage1_kernel(
                     CHUNK,
                     R,
                     BLOCK_W,
-                    HAS_SCALE,
+                    SCALE_MODE,
+                    S_ROW,
+                    S_BLOCK,
                     BLOCK_M,
                     DBG,
                     FENCE_1W,
@@ -305,7 +315,7 @@ def _stage1_kernel(
         expert = tl.load(tile_expert_ptr + pid_m)
         gemm1_tile(
             x_ptr,
-            recv_scale,
+            x_scale_ptr,
             w1_ptr,
             w1_scale_ptr,
             h_ptr,
@@ -316,12 +326,13 @@ def _stage1_kernel(
             H,
             I,
             limit,
-            FP8,
+            QM,
             CLAMP,
             BLOCK_M,
             BLOCK_N,
             BLOCK_K,
             FUSED_DOT,
+            SWZ,
         )
         n_work += 1
         w = _claim(ctr_ptr, pid, grid, CLAIM_XCD, NUM_XCDS)
@@ -357,6 +368,7 @@ def resident_capacity(compiled, device=None, lds_per_cu: int = 160 * 1024, simds
         "occupancy": occ,
         "per_cu": per_cu,
         "total": per_cu * num_cus(device),
+        "mfma": sorted(set(re.findall(r"v_mfma\w*", compiled.asm["amdgcn"]))),
     }
 
 
@@ -381,6 +393,7 @@ class Stage1Fused:
         claim_xcd: bool = False,
         fence_1w: bool = True,
         stamps: bool = False,
+        gemm_overrides: dict | None = None,
     ):
         self.sync, self.gemm, self.max_tiles = sync, gemm, max_tiles
         self.P, self.chunk, self.rows, self.block_w = producers, chunk, rows, block_w
@@ -392,7 +405,11 @@ class Stage1Fused:
         self.tile_ready = ctx.zeros((2, max_tiles), dtype=torch.int32)  # symmetric, written by peers
         self.ctr = torch.zeros(CTR_WORDS, dtype=torch.int32, device=dev)
         self.xcds = num_xcds(dev)
-        cfg = gemm.cfg1
+        # GEMM1 config of the fused kernel: the adapter's, with optional overrides (num_warps, matrix_instr_nonkdim;
+        # the weight-scale layout must stay the adapter's)
+        self.cfg = replace(gemm.cfg1, **(gemm_overrides or {}))
+        assert self.cfg.SWIZZLE_SCALE == gemm.cfg1.SWIZZLE_SCALE and self.cfg.BLOCK_N == gemm.cfg1.BLOCK_N
+        cfg = self.cfg
         self.programs = programs or num_cus(dev) * cfg.programs_per_cu
         self.programs = max(self.xcds, self.programs // self.xcds * self.xcds)
         self.stamps = torch.zeros((self.programs, STAMP_WORDS), dtype=torch.int64, device=dev) if stamps else None
@@ -402,9 +419,10 @@ class Stage1Fused:
         g, s = self.gemm, self.sync
         H = recv.x_rows.shape[1]
         inter = g.w1.shape[1] // 2
-        cfg = g.cfg1
-        fp8 = recv.x_fp8 is not None
+        cfg = self.cfg
+        qm = g.qm
         W_ROW = xw.shape[1]
+        mode, s_row = scale_mode(xs)
         # default: whole rows per load ([R, BLOCK_W] with R * BLOCK_W = COPY_ELEMS int32), so each producer has many
         # bytes in flight; the copy is latency bound per program (a 256-column block made it ~1.6x slower)
         block_w = self.block_w or min(triton.next_power_of_2(W_ROW), COPY_ELEMS)
@@ -423,8 +441,9 @@ class Stage1Fused:
             recv.weight,
             self.tile_ready,
             recv.x_rows,
+            recv.scale_rows,
             g.w1,
-            g.w1_scale if fp8 else g.w1,
+            g.w1_scale if qm != QM_BF16 else g.w1,
             plan.tile_expert,
             plan.num_tiles,
             plan.tile_rows,
@@ -447,10 +466,12 @@ class Stage1Fused:
             CHUNK=self.chunk,
             R=rows,
             BLOCK_W=block_w,
-            HAS_SCALE=xs is not None,
+            SCALE_MODE=mode,
+            S_ROW=s_row,
+            S_BLOCK=triton.next_power_of_2(s_row),
             H=H,
             I=inter,
-            FP8=fp8,
+            QM=qm,
             CLAMP=g.shape.swiglu_limit > 0,
             BLOCK_M=BM,
             BLOCK_N=cfg.BLOCK_N,
@@ -458,6 +479,7 @@ class Stage1Fused:
             GROUP_M=cfg.GROUP_M,
             NUM_XCDS=self.xcds,
             FUSED_DOT=cfg.FUSED_DOT,
+            SWZ=qm >= QM_W4 and cfg.SWIZZLE_SCALE,
             CLAIM_XCD=self.claim_xcd,
             TIMEOUT=s.timeout,
             STAMPS=self.stamps is not None,
@@ -477,8 +499,13 @@ class Stage1Fused:
     def __call__(self, plan, xw, xs, weights, recv, h, h_scale):
         """Dispatch this rank's rows and run GEMM1 on the rows this rank receives (h, h_scale as gemm1.gemm1)."""
         g = self.gemm
-        fp8 = recv.x_fp8 is not None
-        h_out, amax = (g.ws.h_tmp, g.ws.amax) if fp8 else (h, h)
+        two_pass = g.qm in (QM_FP8, QM_W4)  # bf16 scratch h + quant_h after the kernel
+        if two_pass:
+            h_out, amax = g.ws.h_tmp, g.ws.amax
+        elif g.qm == QM_A8W4:
+            h_out, amax = h, h_scale
+        else:
+            h_out, amax = h, h
         args, kw = self._args(plan, xw, xs, weights, recv, h_out, amax)
         if self.resources is None:  # compile, then check that every program is resident (P3)
             compiled = _stage1_kernel.warmup(*args, grid=(1,), **kw)
@@ -489,7 +516,7 @@ class Stage1Fused:
             raise RuntimeError(f"stage1 grid {self.programs} (P={self.P}) exceeds resident capacity {self.resources}")
         self.ctr.zero_()
         _stage1_kernel[(self.programs,)](*args, **kw)
-        if fp8:
+        if two_pass:
             quant_h(g.ws, plan.num_tiles, h, h_scale)
 
     def stamp_summary(self):

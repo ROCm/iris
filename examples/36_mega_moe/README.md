@@ -10,6 +10,7 @@ activations and weights, DeepSeek-V4-like shape (hidden 7168, inter 3072, 384 ex
 | M1 primitive probes (`probes/`, results in `probes/RESULTS.md`) | done |
 | A1 multi-kernel layer (`a1.py`, `kernels/`): prepare → dispatch → GEMM1 → GEMM2 + scatter → combine | done |
 | A2 dispatch ‖ GEMM1 in one persistent kernel (`a1.py --stage1 fused`, `kernels/stage1_fused.py`) | done |
+| MXFP4 weights: `--numerics w4` (fp8 per-token x) and `a8w4` (FlyDSL's a8w4: fp8 x + 1x32 E8M0), `tl.dot_scaled` | done |
 | Variant B single kernel | planned |
 
 `CONTRACT.md` fixes the buffer layout shared by the kernels.
@@ -65,6 +66,47 @@ run); consumers wait ~0.17 ms on average, mostly for the first tiles. Fences in 
 another 0.34 ms, see below. P = 48-64 is best (96: 3.44, 128: 3.55; P = 32 starves the copy: 4.56 vs 3.68 at
 P = 64, both with all-wave fences); chunk 32-128 within 0.1 ms;
 per-XCD work counters left a 1.5 ms tail (no stealing between XCDs), so the claim is global.
+
+## MXFP4 weights (`--numerics w4 | a8w4`, MI355X)
+
+Formats (`CONTRACT.md`, `common/reference.py`): weights MXFP4 = packed e2m1 + one E8M0 per 32 along K, from aiter's
+torch `per_1x32` fp4 quantizer (`ceil_pow2(amax / 6)`, RNE; `reference.quant_mxfp4` is bit-identical to it).
+`w4` keeps the fp8 F1 activations (per-token scale, h requantized per row). `a8w4` matches FlyDSL MegaMoEV2: x in fp8
+with 1x32 E8M0 scales (FlyDSL prepare rounding, `ceil_pow2(amax * fp32(1/448))`; 7,168 + 224 B per dispatched row),
+h requantized per 1x32 inside the GEMM1 epilogue with FlyDSL's GEMM1 rounding (no `quant_h`, no bf16 scratch), GEMM2
+takes h's scales (written preshuffled, FlyDSL's `_s1_osd` layout). Both GEMMs use `tl.dot_scaled(..., "e4m3", w,
+w_scale, "e2m1")`, which compiles to `v_mfma_scale_f32_16x16x128_f8f6f4` / `32x32x64` (checked in the ISA; no
+dequant path). Weight scales are preshuffled into aiter's gfx950 layout (`gemm1.swizzle_mx_scale`) where the config
+uses BLOCK_K 256: vectorized scale reads, the largest single step (w4 GEMM1 2.74 -> 2.19 ms). a8w4 uses 4 warps so
+the 1 KiB activation-scale tile per K step takes the async LDS path (2 B per thread with 8 warps does not).
+
+Single GPU, DSV4 shape, 49,152 rows over 48 experts, uniform (`bench/bench_grouped_gemm.py`, ms; GEMM1 includes
+`quant_h` for fp8/w4):
+
+| | fp8 | w4 | a8w4 | aiter a8w4 Triton (`moe_gemm_a8w4`) |
+|---|---|---|---|---|
+| GEMM1 + SwiGLU + requant | 2.38 | 2.18 | 2.23 | 2.08-2.12 |
+| GEMM2 + weight | 1.27 | 1.09 | 1.17 | 1.31-1.36 |
+
+Configs (all 1 program per CU, no spills): GEMM1 w4 BN 128 / BK 256 / 2 stages / 8 warps / 16x16x128, 228 VGPRs,
+132 KiB LDS; GEMM1 a8w4 the same with 4 warps, 393 VGPRs, 134 KiB; GEMM2 w4 BN 512 / BK 128 / 3 stages / 8 warps /
+32x32x64, 244 VGPRs, 150 KiB; GEMM2 a8w4 BN 256 / BK 256 / 2 stages / 4 warps / 16x16x128, 332 VGPRs, 134 KiB.
+Accuracy: MXFP4 weights cost ~0.23-0.25 rel-L2 vs the fp32 golden output with these random weights (0.116 per
+weight tensor); the kernels add <= 2.5e-2 (w4, mostly the fp8 payload) and <= 4e-3 (a8w4) on top of the same-numerics
+reference.
+
+EP8, 8192 tokens per rank, uniform, `--stage1 fused --payload fp8` (slowest rank, ms; all five routes pass, 1000
+graph replays clean for w4 and a8w4):
+
+| | quant + prepare | stage1 (dispatch ‖ GEMM1) | GEMM2 + scatter | combine | full-layer replay |
+|---|---|---|---|---|---|
+| fp8 | 0.42 | 3.33 | 1.77 | 0.28 | 5.54 |
+| w4 | 0.39 | 2.95 | 1.92 | 0.30 | 5.33 |
+| a8w4 | 0.37 | 3.56 | 1.62 | 0.27 | 5.46 |
+| FlyDSL MegaMoEV2 a8w4 | ~0.155 | 2.25-2.30 | ~2.2 (incl. combine) | | ~4.5 |
+
+Open: a8w4 GEMM1 inside the fused stage1 is ~0.6 ms slower than w4 (standalone they are within 0.05 ms; an 8-warp /
+32x32 stage1 config gives the same 3.54-3.58 ms); GEMM2 + scatter does not get faster with w4 (scatter bound).
 
 ## Compiler issues found (worked around here)
 

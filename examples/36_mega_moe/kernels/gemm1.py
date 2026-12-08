@@ -12,12 +12,19 @@ Grouped GEMM1 + SwiGLU over the padded receive layout of ``CONTRACT.md``.
   ``num_tiles * (I // BLOCK_N)`` (``num_tiles`` is read on the device, so the launch is graph-safe and
   needs no host sync). Work ids are remapped so that the ids in flight on one XCD are contiguous, then
   grouped ``GROUP_M`` m-tiles at a time (the m-tiles of one expert reuse the same weight tiles in L2).
-* Numerics (``common/reference.py``):
+* Numerics (``common/reference.py``; the kernel mode ``QM`` is inferred from the dtypes, see :func:`quant_mode`):
   - bf16: bf16 x and w1, fp32 accumulate, h stored bf16.
   - fp8 F1: fp8 x with a per-row scale, fp8 w1 with a per-output-channel scale, fp32 accumulate, scales
     applied in the epilogue; h requantized **per row** to fp8.
+  - w4: fp8 x with a per-row scale, MXFP4 w1 (packed e2m1 ``uint8 [E, 2I, H/2]`` + E8M0 ``uint8 [E, 2I, H/32]``,
+    same gate/up interleave on rows); ``tl.dot_scaled`` (gfx950: ``v_mfma_scale_f32_*_f8f6f4``, A scale 1.0),
+    row scale applied in the epilogue; h requantized per row to fp8 as for fp8 (two passes, below).
+  - a8w4: fp8 x with one E8M0 scale per 32 columns (``uint8 [MAX_ROWS, H/32]``), MXFP4 w1; both scales go to the
+    MFMA. h is requantized **per 1x32 group inside the epilogue** (FlyDSL's rounding,
+    ``common.reference.quant_mxfp8_h``): a group of 32 columns is tile-local, so there is no second pass and no
+    bf16 scratch; ``h_scale`` is ``uint8 [MAX_ROWS, I/32]``.
 
-Per-row requantization of h (fp8) needs the amax over all ``I`` columns of a row, which are spread over
+Per-row requantization of h (fp8, w4) needs the amax over all ``I`` columns of a row, which are spread over
 ``I // BLOCK_N`` programs. Choice: **two passes**. GEMM1 writes h in bf16 to a scratch buffer plus the
 partial amax of each (row, n-tile) into ``amax[MAX_ROWS, I // BLOCK_N]`` (plain stores: no atomics, no
 memset, graph-replay safe); a small ``quant_h`` kernel reduces the partial amaxes and writes fp8 h and
@@ -28,14 +35,19 @@ before requant adds ~2^-9 relative error, negligible next to the fp8 step. A lat
 GEMM2's A load (GEMM2 reads bf16 h and the per-row amax directly).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import triton
 import triton.language as tl
 
+from .prepare import round_e4m3_rne
+
 BM = 128  # m-tile rows (CONTRACT.md)
 GU_GROUP = 16  # gate/up interleave group
+MXG = 32  # elements per E8M0 scale
+# kernel quant modes (constexpr QM)
+QM_BF16, QM_FP8, QM_W4, QM_A8W4 = 0, 1, 2, 3
 
 LAST = {}  # last compiled GEMM kernel (n_regs / n_spills / metadata.shared for benchmarks)
 
@@ -52,11 +64,61 @@ class Gemm1Config:
     matrix_instr_nonkdim: int = 16
     kpack: int = 1
     FUSED_DOT: bool = True  # one dot over 2 * BLOCK_N interleaved w1 rows (else two dots, gate and up)
+    SWIZZLE_SCALE: bool = False  # MXFP4: w1_scale in the gfx950 (CDNA4) preshuffled layout, swizzle_mx_scale()
 
 
-# Best of the sweep in bench/bench_grouped_gemm.py (MI355X, DSV4 shape, 49152 rows over 48 experts).
+# Best of the sweep in bench/bench_grouped_gemm.py (MI355X, DSV4 shape, 49152 rows over 48 experts). MXFP4: BLOCK_K
+# 256 with the preshuffled weight scales (vectorized scale reads from LDS) was the step (w4: 2.19 vs 2.74 ms).
 DEFAULT_BF16 = Gemm1Config(BLOCK_N=128, BLOCK_K=64, num_stages=3, programs_per_cu=1)
 DEFAULT_FP8 = Gemm1Config(BLOCK_N=128, BLOCK_K=128, num_stages=3, programs_per_cu=1, matrix_instr_nonkdim=32)
+DEFAULT_W4 = Gemm1Config(BLOCK_N=128, BLOCK_K=256, num_stages=2, programs_per_cu=1, SWIZZLE_SCALE=True)
+# a8w4: 4 warps, so the [128, BLOCK_K/32] A-scale tile (1 KiB) is 4 B per thread and takes the async (direct-to-LDS)
+# load path; with 8 warps it is 2 B per thread, loaded synchronously through registers (2.36 vs 2.45-2.70 ms).
+DEFAULT_A8W4 = Gemm1Config(BLOCK_N=128, BLOCK_K=256, num_stages=2, programs_per_cu=1, num_warps=4, SWIZZLE_SCALE=True)
+
+
+def swizzle_mx_scale(scale: torch.Tensor) -> torch.Tensor:
+    """E8M0 weight scales ``[E, N, K/32]`` -> gfx950 preshuffled ``[E, N/32, K]`` (aiter ``shuffle_scale_moe`` for
+    gfx950: 32-row stripes, 8 scale columns per 256-byte chunk). The kernels load a ``[BLOCK_N/32, BLOCK_K]`` slab
+    and undo it in registers (:func:`unswizzle_mx_scale`), which matches the scaled-MFMA scale layout."""
+    E, N, KS = scale.shape
+    assert N % 32 == 0 and KS % 8 == 0
+    x = scale.reshape(E, N // 32, 2, 16, KS // 8, 2, 4, 1).permute(0, 1, 4, 6, 3, 5, 2, 7)
+    return x.reshape(E, N // 32, KS * 32).contiguous()
+
+
+@triton.jit
+def unswizzle_mx_scale(x, BLOCK_N: tl.constexpr, SCALE_K: tl.constexpr):
+    """``[BLOCK_N/32, SCALE_K*32]`` slab of :func:`swizzle_mx_scale` -> ``[BLOCK_N, SCALE_K]`` (aiter
+    ``unswizzle_mx_scale_cdna4``)."""
+    x = x.reshape(BLOCK_N // 32, SCALE_K // 8, 4, 16, 2, 2, 1)
+    x = x.permute(0, 5, 3, 1, 4, 2, 6)
+    return x.reshape(BLOCK_N, SCALE_K)
+
+
+def quant_mode(x_dtype, w_dtype, x_scale=None) -> int:
+    """Kernel mode from the operand dtypes: MXFP4 weights are uint8; a8w4 has uint8 (E8M0) activation scales."""
+    if w_dtype == torch.uint8:
+        return QM_A8W4 if x_scale is not None and x_scale.dtype == torch.uint8 else QM_W4
+    return QM_BF16 if x_dtype in (torch.bfloat16, torch.float16) else QM_FP8
+
+
+def default_config(qm: int) -> Gemm1Config:
+    return {QM_BF16: DEFAULT_BF16, QM_FP8: DEFAULT_FP8, QM_W4: DEFAULT_W4, QM_A8W4: DEFAULT_A8W4}[qm]
+
+
+def fit_config(cfg: Gemm1Config, H: int, inter: int) -> Gemm1Config:
+    """Shrink BLOCK_K / BLOCK_N for small shapes (tests): BLOCK_K | H, BLOCK_N | I (drops SWIZZLE_SCALE below
+    BLOCK_K 256)."""
+    bk, bn = cfg.BLOCK_K, cfg.BLOCK_N
+    while H % bk:
+        bk //= 2
+    while inter % bn:
+        bn //= 2
+    swz = cfg.SWIZZLE_SCALE and bk % 256 == 0
+    if (bk, bn, swz) == (cfg.BLOCK_K, cfg.BLOCK_N, cfg.SWIZZLE_SCALE):
+        return cfg
+    return replace(cfg, BLOCK_K=bk, BLOCK_N=bn, SWIZZLE_SCALE=swz)
 
 
 @triton.jit
@@ -87,6 +149,53 @@ def _xcd_remap(it, pid, grid, NUM_XCDS: tl.constexpr):
 
 
 @triton.jit
+def swizzled_scale_offset(r, c, KS: tl.constexpr):
+    """Byte offset of scale (row ``r``, scale column ``c``) of an ``[R, KS]`` E8M0 matrix in the preshuffled layout of
+    :func:`swizzle_mx_scale` (``[R/32, KS*32]``; FlyDSL's ``_s1_osd`` layout: ``d0*KS*32 + d3*256 + d5*64 + d2*4 +
+    d4*2 + d1``)."""
+    return (r // 32) * (KS * 32) + (c // 8) * 256 + (c % 4) * 64 + (r % 16) * 4 + ((c // 4) % 2) * 2 + (r // 16) % 2
+
+
+@triton.jit
+def mx_requant_store(h, rows, cols, out_ptr, out_scale_ptr, scol0, N: tl.constexpr, BLOCK_M: tl.constexpr,
+                     BLOCK_N: tl.constexpr, SCALE_SWZ: tl.constexpr):  # fmt: skip
+    """fp8 + E8M0 per 32 columns of fp32 ``h [BLOCK_M, BLOCK_N]`` (``common.reference.quant_mxfp8_h``, FlyDSL's GEMM1
+    epilogue rounding): ``e = max(round_pow2(amax) - 8, 0)``, ``q = fp8_rne(h * 2**(127 - e))``; values stay < 384.
+    Stores ``out[rows, cols]`` and the scale of (row, ``scol0 + g``) of the ``[rows, N/32]`` scale matrix, row-major
+    or (``SCALE_SWZ``) preshuffled (:func:`swizzled_scale_offset`)."""
+    G: tl.constexpr = BLOCK_N // 32
+    h3 = tl.reshape(h, (BLOCK_M, G, 32))
+    amax = tl.max(tl.abs(h3), axis=2)
+    e = ((amax.to(tl.int32, bitcast=True) + 0x400000) & -8388608) >> 23
+    e = tl.minimum(tl.maximum(e - 8, 0), 254)
+    qs = ((254 - e) << 23).to(tl.float32, bitcast=True)
+    q3 = h3 * qs[:, :, None]
+    q3 = round_e4m3_rne(tl.minimum(tl.maximum(q3, -448.0), 448.0))
+    q = tl.reshape(q3, (BLOCK_M, BLOCK_N)).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + rows[:, None] * N + cols[None, :], q)
+    scols = scol0 + tl.arange(0, G)
+    if SCALE_SWZ:
+        soff = swizzled_scale_offset(rows[:, None], scols[None, :], N // 32)
+    else:
+        soff = rows[:, None] * (N // 32) + scols[None, :]
+    tl.store(out_scale_ptr + soff, e.to(tl.uint8))
+
+
+def h_scale_swizzled(inter: int) -> bool:
+    """a8w4: GEMM1 writes h's E8M0 scales preshuffled (GEMM2's A scale, loaded like the weight scales) when the
+    32-column groups of a row fill 256-column chunks (``I % 256 == 0``); row-major otherwise (small test shapes)."""
+    return inter % 256 == 0
+
+
+def unswizzle_act_scale(scale: torch.Tensor, cols: int) -> torch.Tensor:
+    """Host inverse of the preshuffled ``[R/32, KS*32]`` layout -> row-major ``[R, KS]`` (tests, checks)."""
+    r32, n = scale.shape
+    KS = cols
+    x = scale.reshape(r32, KS // 8, 4, 16, 2, 2, 1).permute(0, 5, 3, 1, 4, 2, 6)
+    return x.reshape(r32 * 32, KS).contiguous()
+
+
+@triton.jit
 def gemm1_tile(
     x_ptr,
     x_scale_ptr,
@@ -100,14 +209,20 @@ def gemm1_tile(
     H: tl.constexpr,
     I: tl.constexpr,
     limit,
-    FP8: tl.constexpr,
+    QM: tl.constexpr,
     CLAMP: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     FUSED_DOT: tl.constexpr,
+    SWZ: tl.constexpr = False,
 ):
-    """One (m-tile, n-tile) of GEMM1 + SwiGLU for local expert ``expert`` (shared with kernels/stage1_fused.py)."""
+    """One (m-tile, n-tile) of GEMM1 + SwiGLU for local expert ``expert`` (shared with kernels/stage1_fused.py).
+
+    ``QM`` (module docstring): 0 bf16, 1 fp8, 2 w4, 3 a8w4. ``h_ptr`` / ``amax_ptr``: bf16 h and nothing (bf16), bf16
+    scratch h and partial amaxes (fp8, w4), fp8 h and its E8M0 scales (a8w4; preshuffled ``[MAX_ROWS/32, I]`` if
+    ``I % 256 == 0``, else ``[MAX_ROWS, I/32]``, see :func:`h_scale_swizzled`).
+    """
     n_tiles_n: tl.constexpr = I // BLOCK_N
     offs_bm = tl.arange(0, BLOCK_M)
     offs_bn = tl.arange(0, BLOCK_N)
@@ -120,7 +235,46 @@ def gemm1_tile(
     wrow_g = expert * (2 * I) + (col0 // 16) * 32 + w_row_g  # [BLOCK_N]
 
     a_ptrs = x_ptr + rows[:, None] * H + offs_k[None, :]
-    if FUSED_DOT:
+    if QM >= 2:
+        tl.static_assert(FUSED_DOT, "MXFP4 GEMM1 needs FUSED_DOT")
+        # MXFP4 w1: rows 2*col0 .. 2*col0 + 2*BLOCK_N (gate/up groups of 16), packed e2m1 along K + E8M0 per 32
+        offs_b2 = tl.arange(0, 2 * BLOCK_N)
+        wrow = expert * (2 * I) + 2 * col0 + offs_b2
+        offs_kp = tl.arange(0, BLOCK_K // 2)
+        offs_ks = tl.arange(0, BLOCK_K // 32)
+        b_ptrs = w1_ptr + wrow[None, :] * (H // 2) + offs_kp[:, None]  # [BLOCK_K / 2, 2 * BLOCK_N]
+        if SWZ:  # [2 * BLOCK_N / 32, BLOCK_K] slab of the preshuffled scales (row = 32 w1 rows, H bytes)
+            srow = expert * (2 * I // 32) + (2 * col0) // 32 + tl.arange(0, 2 * BLOCK_N // 32)
+            bs_ptrs = w1_scale_ptr + srow[:, None] * H + offs_k[None, :]
+            BS_STEP: tl.constexpr = BLOCK_K
+        else:
+            bs_ptrs = w1_scale_ptr + wrow[:, None] * (H // 32) + offs_ks[None, :]  # [2 * BLOCK_N, BLOCK_K / 32]
+            BS_STEP: tl.constexpr = BLOCK_K // 32
+        as_ptrs = x_scale_ptr + rows[:, None] * (H // 32) + offs_ks[None, :]  # a8w4: [BLOCK_M, BLOCK_K / 32]
+        acc = tl.zeros((BLOCK_M, 2 * BLOCK_N), dtype=tl.float32)
+        for _k in range(0, H // BLOCK_K):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            bs = tl.load(bs_ptrs)
+            if SWZ:
+                bs = unswizzle_mx_scale(bs, 2 * BLOCK_N, BLOCK_K // 32)
+            if QM == 3:
+                xs_k = tl.load(as_ptrs)
+                acc = tl.dot_scaled(a, xs_k, "e4m3", b, bs, "e2m1", acc, fast_math=True)
+                as_ptrs += BLOCK_K // 32
+            else:
+                acc = tl.dot_scaled(a, None, "e4m3", b, bs, "e2m1", acc, fast_math=True)
+            a_ptrs += BLOCK_K
+            b_ptrs += BLOCK_K // 2
+            bs_ptrs += BS_STEP
+        if QM == 2:
+            xs = tl.load(x_scale_ptr + rows)
+            acc = acc * xs[:, None]
+        acc4 = tl.reshape(acc, (BLOCK_M, BLOCK_N // 16, 2, 16))
+        acc_g, acc_u = tl.split(tl.permute(acc4, (0, 1, 3, 2)))
+        acc_g = tl.reshape(acc_g, (BLOCK_M, BLOCK_N))
+        acc_u = tl.reshape(acc_u, (BLOCK_M, BLOCK_N))
+    elif FUSED_DOT:
         # rows 2*col0 .. 2*col0 + 2*BLOCK_N of the interleaved w1: gate/up groups of 16
         offs_b2 = tl.arange(0, 2 * BLOCK_N)
         wrow = expert * (2 * I) + 2 * col0 + offs_b2
@@ -132,7 +286,7 @@ def gemm1_tile(
             acc = tl.dot(a, b, acc)
             a_ptrs += BLOCK_K
             b_ptrs += BLOCK_K
-        if FP8:
+        if QM == 1:
             xs = tl.load(x_scale_ptr + rows)
             ws = tl.load(w1_scale_ptr + wrow)
             acc = acc * xs[:, None] * ws[None, :]
@@ -154,7 +308,7 @@ def gemm1_tile(
             a_ptrs += BLOCK_K
             bg_ptrs += BLOCK_K
             bu_ptrs += BLOCK_K
-        if FP8:
+        if QM == 1:
             xs = tl.load(x_scale_ptr + rows)
             wsg = tl.load(w1_scale_ptr + wrow_g)
             wsu = tl.load(w1_scale_ptr + wrow_g + 16)
@@ -166,12 +320,15 @@ def gemm1_tile(
     h = acc_g * tl.sigmoid(acc_g) * acc_u
 
     cols = col0 + offs_bn
-    h_out = h.to(h_ptr.dtype.element_ty)
-    tl.store(h_ptr + rows[:, None] * I + cols[None, :], h_out)
-    if FP8:
-        # amax of what quant_h will read (the bf16-rounded h)
-        amax = tl.max(tl.abs(h_out.to(tl.float32)), axis=1)
-        tl.store(amax_ptr + rows * n_tiles_n + pid_n, amax)
+    if QM == 3:
+        mx_requant_store(h, rows, cols, h_ptr, amax_ptr, pid_n * (BLOCK_N // 32), I, BLOCK_M, BLOCK_N, I % 256 == 0)
+    else:
+        h_out = h.to(h_ptr.dtype.element_ty)
+        tl.store(h_ptr + rows[:, None] * I + cols[None, :], h_out)
+        if QM == 1 or QM == 2:
+            # amax of what quant_h will read (the bf16-rounded h)
+            amax = tl.max(tl.abs(h_out.to(tl.float32)), axis=1)
+            tl.store(amax_ptr + rows * n_tiles_n + pid_n, amax)
 
 
 @triton.jit
@@ -182,12 +339,12 @@ def _gemm1_kernel(
     w1_scale_ptr,
     tile_expert_ptr,
     num_tiles_ptr,
-    h_ptr,  # bf16 [MAX_ROWS, I]: h (bf16) or the scratch h (fp8)
-    amax_ptr,  # fp32 [MAX_ROWS, I // BLOCK_N] (fp8 only)
+    h_ptr,  # bf16 [MAX_ROWS, I]: h (bf16) or the scratch h (fp8, w4); fp8 h (a8w4)
+    amax_ptr,  # fp32 [MAX_ROWS, I // BLOCK_N] (fp8, w4); uint8 h_scale [MAX_ROWS, I // 32] (a8w4)
     H: tl.constexpr,
     I: tl.constexpr,
     limit,
-    FP8: tl.constexpr,
+    QM: tl.constexpr,
     CLAMP: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -195,6 +352,7 @@ def _gemm1_kernel(
     GROUP_M: tl.constexpr,
     NUM_XCDS: tl.constexpr,
     FUSED_DOT: tl.constexpr,
+    SWZ: tl.constexpr,
 ):
     pid = tl.program_id(0)
     grid = tl.num_programs(0)
@@ -221,12 +379,13 @@ def _gemm1_kernel(
                 H,
                 I,
                 limit,
-                FP8,
+                QM,
                 CLAMP,
                 BLOCK_M,
                 BLOCK_N,
                 BLOCK_K,
                 FUSED_DOT,
+                SWZ,
             )
 
 
@@ -302,27 +461,49 @@ def gemm1(
     workspace: Gemm1Workspace | None = None,
     config: Gemm1Config | None = None,
 ):
-    """Grouped GEMM1 + SwiGLU (+ per-row fp8 requant). See module docstring and CONTRACT.md.
+    """Grouped GEMM1 + SwiGLU (+ fp8 requant). See module docstring and CONTRACT.md.
 
     Args:
-        x: [MAX_ROWS, H] bf16 or fp8. x_scale: [MAX_ROWS] fp32 (fp8 only; ignored for bf16).
-        w1: [E_loc, 2I, H] in interleave_gate_up(16) layout, bf16 or fp8. w1_scale: [E_loc, 2I] fp32 (fp8).
+        x: [MAX_ROWS, H] bf16 or fp8. x_scale: [MAX_ROWS] fp32 (fp8, w4), uint8 E8M0 [MAX_ROWS, H/32] (a8w4),
+            ignored for bf16.
+        w1: [E_loc, 2I, H] in interleave_gate_up(16) layout, bf16 or fp8; or MXFP4 packed uint8 [E_loc, 2I, H/2].
+        w1_scale: [E_loc, 2I] fp32 (fp8) or uint8 E8M0 [E_loc, 2I, H/32] (MXFP4), same row interleave; with
+            ``config.SWIZZLE_SCALE`` the preshuffled ``[E_loc, 2I/32, H]`` (:func:`swizzle_mx_scale`).
         tile_expert: [MAX_TILES] int32. num_tiles: [1] int32 (device).
-        h, h_scale: optional outputs ([MAX_ROWS, I] bf16 or fp8; [MAX_ROWS] fp32 for fp8).
+        h, h_scale: optional outputs ([MAX_ROWS, I] bf16 or fp8; h_scale [MAX_ROWS] fp32 for fp8 / w4,
+            uint8 E8M0 for a8w4: preshuffled [MAX_ROWS/32, I] if ``h_scale_swizzled(I)``, else [MAX_ROWS, I/32]).
     Returns:
         (h, h_scale) -- h_scale is None for bf16.
     """
     max_rows, H = x.shape
     E_loc, N2, Hw = w1.shape
     inter = N2 // 2
-    assert Hw == H and max_rows % BM == 0
-    fp8 = x.dtype not in (torch.bfloat16, torch.float16)
-    cfg = config or (DEFAULT_FP8 if fp8 else DEFAULT_BF16)
+    qm = quant_mode(x.dtype, w1.dtype, x_scale)
+    mx = qm >= QM_W4
+    assert (Hw * 2 if mx else Hw) == H and max_rows % BM == 0
+    cfg = config or fit_config(default_config(qm), H, inter)
+    if config is None and mx:  # default config: follow the layout of the given scales
+        cfg = replace(cfg, SWIZZLE_SCALE=w1_scale.shape[1] == N2 // 32)
     assert inter % cfg.BLOCK_N == 0 and cfg.BLOCK_N % GU_GROUP == 0 and H % cfg.BLOCK_K == 0
-    assert w1.dtype == x.dtype
+    assert w1.dtype == x.dtype or (mx and x.dtype == torch.float8_e4m3fn)
     assert x.is_contiguous() and w1.is_contiguous()
     dev = x.device
-    if fp8:
+    swz = mx and cfg.SWIZZLE_SCALE
+    if mx:
+        assert w1_scale.dtype == torch.uint8 and w1_scale.is_contiguous()
+        assert w1_scale.shape == ((E_loc, N2 // 32, H) if swz else (E_loc, N2, H // MXG)), (w1_scale.shape, swz)
+        assert not swz or cfg.BLOCK_K % 256 == 0
+    if qm == QM_A8W4:
+        assert cfg.BLOCK_K % MXG == 0 and cfg.BLOCK_N % MXG == 0
+        assert x_scale.shape == (max_rows, H // MXG)
+        if h is None:
+            h = torch.empty((max_rows, inter), dtype=x.dtype, device=dev)
+        hs_shape = (max_rows // 32, inter) if h_scale_swizzled(inter) else (max_rows, inter // MXG)
+        if h_scale is None:
+            h_scale = torch.empty(hs_shape, dtype=torch.uint8, device=dev)
+        assert h_scale.dtype == torch.uint8 and h_scale.shape == hs_shape and h_scale.is_contiguous()
+        h_out, amax = h, h_scale
+    elif qm in (QM_FP8, QM_W4):
         assert x_scale is not None and w1_scale is not None
         if workspace is None:
             workspace = Gemm1Workspace(max_rows, inter, cfg.BLOCK_N, dev)
@@ -350,7 +531,7 @@ def gemm1(
         H=H,
         I=inter,
         limit=float(swiglu_limit),
-        FP8=fp8,
+        QM=qm,
         CLAMP=swiglu_limit > 0,
         BLOCK_M=BM,
         BLOCK_N=cfg.BLOCK_N,
@@ -358,16 +539,16 @@ def gemm1(
         GROUP_M=cfg.GROUP_M,
         NUM_XCDS=num_xcds(dev),
         FUSED_DOT=cfg.FUSED_DOT,
+        SWZ=swz,
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
         waves_per_eu=cfg.waves_per_eu,
         matrix_instr_nonkdim=cfg.matrix_instr_nonkdim,
         kpack=cfg.kpack,
     )
-    if not fp8:
-        return h, None
-    quant_h(workspace, num_tiles, h, h_scale)
-    return h, h_scale
+    if qm in (QM_FP8, QM_W4):
+        quant_h(workspace, num_tiles, h, h_scale)
+    return h, (None if qm == QM_BF16 else h_scale)
 
 
 def quant_h(workspace: Gemm1Workspace, num_tiles, h, h_scale):

@@ -22,7 +22,9 @@ sys.path.insert(0, str(PROJECT_ROOT / "examples" / "36_mega_moe"))
 
 from common import reference as ref  # noqa: E402
 from common.routing import SMALL, MoEShape  # noqa: E402
-from kernels.gemm1 import BM, gemm1, layout_from_counts  # noqa: E402
+from kernels.gemm1 import BM, gemm1, layout_from_counts, swizzle_mx_scale, unswizzle_act_scale  # noqa: E402
+from kernels import gemm1 as g1mod  # noqa: E402
+from kernels import gemm2 as g2mod  # noqa: E402
 from kernels.gemm2 import gemm2  # noqa: E402
 
 MEDIUM = MoEShape(hidden=1024, inter=512, experts=8, topk=6, swiglu_limit=10.0)
@@ -52,12 +54,17 @@ class Case:
         x = torch.randn((self.max_rows, shape.hidden), generator=g, device=dev).to(torch.bfloat16)
         self.weight = torch.rand((self.max_rows,), generator=g, device=dev)
         self.weight[self.row_expert < 0] = 0.0
-        fp8 = ref.fp8_dtype(dev) if numerics == "fp8" else None
-        self.w = ref.make_expert_weights(range(len(counts)), shape, device=dev, fp8=fp8)
+        fp8 = ref.fp8_dtype(dev) if numerics != "bf16" else None
+        self.w = ref.make_expert_weights(range(len(counts)), shape, device=dev, numerics=numerics)
         if fp8 is None:
             self.x, self.x_scale = x, None
             self.w1k, self.w1k_scale = ref.interleave_gate_up(self.w.w1), None
             self.w2k, self.w2k_scale = self.w.w2.contiguous(), None
+        elif numerics in ref.MX_NUMERICS:
+            self.x, self.x_scale = ref.quant_act(x, numerics, fp8)
+            self.w1k = ref.interleave_gate_up(self.w.w1_q)
+            self.w1k_scale = ref.interleave_gate_up(self.w.w1_scale)
+            self.w2k, self.w2k_scale = self.w.w2_q.contiguous(), self.w.w2_scale.contiguous()
         else:
             self.x, self.x_scale = ref.quant_fp8_rowwise(x, fp8)
             self.w1k = ref.interleave_gate_up(self.w.w1_q.view(torch.uint8)).view(fp8)
@@ -73,10 +80,10 @@ class Case:
             if idx.numel() == 0:
                 continue
             rows = self.x[idx]
-            if self.numerics == "fp8":
-                a = ref.dequant_fp8_rowwise(rows, self.x_scale[idx])
-                g1 = a @ ref.dequant_fp8_rowwise(self.w.w1_q[e], self.w.w1_scale[e]).T
-                y = ref.expert_forward(rows, self.w, e, self.shape, "fp8", row_scale=self.x_scale[idx])
+            if self.numerics != "bf16":
+                a = ref.dequant_act(rows, self.x_scale[idx])
+                g1 = a @ self.w.w1_deq(e).T
+                y = ref.expert_forward(rows, self.w, e, self.shape, self.numerics, row_scale=self.x_scale[idx])
             else:
                 g1 = rows.float() @ self.w.w1[e].float().T
                 y = ref.expert_forward(rows, self.w, e, self.shape, "bf16")
@@ -89,7 +96,22 @@ def _rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm().clamp(min=1e-30)).item()
 
 
-@pytest.mark.parametrize("numerics", ["bf16", "fp8"])
+def _dequant_h(h, h_scale, numerics):
+    if numerics == "bf16":
+        return h.float()
+    if numerics == "a8w4":
+        if h_scale.shape[0] != h.shape[0]:  # preshuffled (kernels.gemm1.h_scale_swizzled)
+            h_scale = unswizzle_act_scale(h_scale, h.shape[1] // 32)
+        return ref.dequant_mxfp8(h, h_scale)
+    return ref.dequant_fp8_rowwise(h, h_scale)
+
+
+# rel-L2 bounds vs common.reference with the same numerics (h, y). The fp8-family kernels differ from the reference
+# only in the fp32 summation order, which flips an occasional fp8 rounding of h (one e4m3 step is 6-12%).
+TOL_LOCAL = {"bf16": (1e-2, 1e-2), "fp8": (6e-2, 3e-2), "w4": (6e-2, 3e-2), "a8w4": (6e-2, 3e-2)}
+
+
+@pytest.mark.parametrize("numerics", ["bf16", "fp8", "w4", "a8w4"])
 @pytest.mark.parametrize("case", list(COUNTS))
 def test_gemm1_gemm2_local(case, numerics):
     shape, counts = COUNTS[case]
@@ -100,8 +122,8 @@ def test_gemm1_gemm2_local(case, numerics):
     torch.cuda.synchronize()
     h_ref, y_ref = c.expected()
     valid = c.row_expert >= 0
-    h_got = ref.dequant_fp8_rowwise(h, h_scale) if numerics == "fp8" else h.float()
-    tol_h, tol_y = (1e-2, 1e-2) if numerics == "bf16" else (6e-2, 3e-2)
+    h_got = _dequant_h(h, h_scale, numerics)
+    tol_h, tol_y = TOL_LOCAL[numerics]
     assert _rel(h_got[valid], h_ref[valid]) < tol_h
     # y vs the reference expert_forward (which itself requantizes h for fp8)
     assert _rel(out[valid], y_ref[valid]) < tol_y
@@ -111,6 +133,25 @@ def test_gemm1_gemm2_local(case, numerics):
     pad_in = pad[pad < n_valid_rows]
     assert bool((out[pad_in] == 0).all())
     assert bool(out[n_valid_rows:].isnan().all())
+
+
+@pytest.mark.parametrize("numerics", ["w4", "a8w4"])
+def test_mx_default_configs_wide(numerics):
+    """The tuned MXFP4 configs at the DSV4 row width (preshuffled weight scales where the config asks for them)."""
+    c = Case(WIDE, [0, 1, 127, 128, 129, 300, 0, 50], numerics)
+    qm = g1mod.quant_mode(c.x.dtype, c.w1k.dtype, c.x_scale)
+    cfg1 = g1mod.fit_config(g1mod.default_config(qm), WIDE.hidden, WIDE.inter)
+    cfg2 = g2mod.fit_config(g2mod.default_config(qm), WIDE.hidden, WIDE.inter)
+    w1s = swizzle_mx_scale(c.w1k_scale) if cfg1.SWIZZLE_SCALE else c.w1k_scale
+    w2s = swizzle_mx_scale(c.w2k_scale) if cfg2.SWIZZLE_SCALE else c.w2k_scale
+    h, h_scale = gemm1(c.x, c.x_scale, c.w1k, w1s, c.tile_expert, c.num_tiles, WIDE.swiglu_limit, config=cfg1)
+    out = gemm2(h, h_scale, c.w2k, w2s, c.tile_expert, c.num_tiles, c.weight, config=cfg2)
+    torch.cuda.synchronize()
+    h_ref, y_ref = c.expected()
+    valid = c.row_expert >= 0
+    tol_h, tol_y = TOL_LOCAL[numerics]
+    assert _rel(_dequant_h(h, h_scale, numerics)[valid], h_ref[valid]) < tol_h
+    assert _rel(out[valid], y_ref[valid]) < tol_y
 
 
 def test_gemm1_all_empty():
@@ -137,7 +178,7 @@ def shmem():
         gc.collect()
 
 
-@pytest.mark.parametrize("numerics", ["bf16", "fp8"])
+@pytest.mark.parametrize("numerics", ["bf16", "fp8", "w4", "a8w4"])
 @pytest.mark.parametrize("shape", [SMALL, WIDE], ids=["small", "wide"])
 def test_gemm2_scatter(shmem, numerics, shape):
     """Each rank scatters its rows to (src rank, slot) on every rank; compare with the local-mode rows."""

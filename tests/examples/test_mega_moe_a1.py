@@ -21,8 +21,11 @@ sys.path.insert(0, str(EXAMPLE))
 
 import a1  # noqa: E402
 from common import reference as ref  # noqa: E402
-from common.routing import ROUTES, SMALL, make_inputs, tokens_per_rank  # noqa: E402
-from kernels.prepare import quant_fp8  # noqa: E402
+from common.routing import ROUTES, SMALL, MoEShape, make_inputs, tokens_per_rank  # noqa: E402
+from kernels.prepare import quant_fp8, quant_mxfp8  # noqa: E402
+
+# hidden and inter multiples of 256: the preshuffled scale layouts (weights, a8w4 hidden) at the layer level
+MX_SHAPE = MoEShape(hidden=1024, inter=256, experts=16, topk=4, swiglu_limit=4.0)
 
 TOKENS = (96, 160, 64, 200, 32, 128, 8, 100)  # unequal per rank
 
@@ -57,10 +60,10 @@ def _stage1_variants():
 FUSED_OPTS = {"producers": 8, "chunk": 16}
 
 
-def _layer(ctx, tokens, numerics, gemm, stage1, **kw):
+def _layer(ctx, tokens, numerics, gemm, stage1, shape=SMALL, **kw):
     opts = FUSED_OPTS if stage1 == "fused" else None
     return a1.A1Layer(
-        ctx, SMALL, max(tokens), numerics, gemm=gemm, capturable=True, stage1=stage1, stage1_opts=opts, **kw
+        ctx, shape, max(tokens), numerics, gemm=gemm, capturable=True, stage1=stage1, stage1_opts=opts, **kw
     )
 
 
@@ -76,6 +79,24 @@ def test_quant_matches_reference(ctx):
     q_ref, s_ref = ref.quant_fp8_rowwise(x, fp8)
     q, s = torch.empty_like(q_ref), torch.empty_like(s_ref)
     quant_fp8(x, q, s)
+    assert torch.equal(s, s_ref)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+
+
+def test_quant_mxfp8_matches_reference(ctx):
+    """The prepare-side a8w4 quant (fp8 + E8M0 per 32 columns) is bit-identical to common.reference.quant_mxfp8_act."""
+    device = ctx.get_device()
+    fp8 = ref.fp8_dtype(device)
+    if fp8 != torch.float8_e4m3fn:
+        pytest.skip("e4m3fn only")
+    g = torch.Generator(device=device).manual_seed(6)
+    x = torch.randn((300, 7168), device=device, dtype=torch.bfloat16, generator=g)
+    x[::7] *= 1e-3
+    x[1::11, 64:96] = 0  # an all-zero group (amax floor 1e-10)
+    x[2::13, :32] *= 1e4
+    q_ref, s_ref = ref.quant_mxfp8_act(x, fp8)
+    q, s = torch.empty_like(q_ref), torch.empty_like(s_ref)
+    quant_mxfp8(x, q, s)
     assert torch.equal(s, s_ref)
     assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
 
@@ -98,6 +119,34 @@ def test_layer_all_routes(ctx, gemm, stage1, numerics):
         rr = ref.reference_local(x, w, ids, SMALL, numerics, cache=cache)
         cmp = a1.compare(layer, out, rr, ids)
         assert cmp["out_rel_l2"] <= a1.TOL[numerics], (route, cmp)
+    del layer
+    ctx.barrier()
+
+
+@pytest.mark.parametrize("payload", ["bf16", "fp8"])
+@pytest.mark.parametrize("stage1", ["separate", "fused"])
+@pytest.mark.parametrize("numerics", ["w4", "a8w4"])
+@pytest.mark.parametrize("shape", [SMALL, MX_SHAPE], ids=["small", "mx"])
+def test_layer_mx_all_routes(ctx, shape, numerics, stage1, payload):
+    """MXFP4 weights (w4, a8w4): received rows and E8M0 scale bytes bit-identical to the source, output vs the
+    reference with the same numerics."""
+    if "triton" not in _gemm_backends():
+        pytest.skip("MXFP4 needs the triton GEMMs")
+    rank, world, device = ctx.get_rank(), ctx.get_num_ranks(), ctx.get_device()
+    tokens = tokens_per_rank(world, list(TOKENS[:world]))
+    layer = _layer(ctx, tokens, numerics, "triton", stage1, shape=shape, payload=payload)
+    cache = {}
+    for route in ROUTES:
+        inputs = a1.all_inputs(shape, world, tokens, route, 1234, device)
+        x, w, ids = inputs[rank]
+        out = layer.forward(x, w, ids)
+        torch.cuda.synchronize()
+        layer.sync.check()
+        st = a1.check_stages(layer, inputs)
+        assert st["stages_ok"], (route, st)
+        rr = ref.reference_local(x, w, ids, shape, numerics, cache=cache, payload=payload)
+        cmp = a1.compare(layer, out, rr, ids)
+        assert cmp["out_rel_l2"] <= a1.tolerance(numerics, payload), (route, cmp)
     del layer
     ctx.barrier()
 
@@ -141,7 +190,7 @@ def test_graph_replay_changing_routing(ctx, gemm, stage1):
     ctx.barrier()
 
 
-@pytest.mark.parametrize("numerics", ["bf16", "fp8"])
+@pytest.mark.parametrize("numerics", ["bf16", "fp8", "w4", "a8w4"])
 def test_fused_graph_replay_routes(ctx, numerics):
     """Fused stage1 under graph replay, every routing mode in rotation (the TILE_READY parity alternates)."""
     if "triton" not in _gemm_backends():

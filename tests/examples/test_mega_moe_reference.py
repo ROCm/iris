@@ -24,7 +24,11 @@ from common.routing import ROUTES, SMALL, make_inputs, routing_histogram  # noqa
 TOKENS = (96, 160, 64, 128, 32, 200, 8, 100)
 # Tolerances between the two references (same math, different GEMM batch sizes). fp8 also sees
 # an occasional one-ulp requantization flip of the hidden row.
-TOL = {"fp32": 1e-5, "bf16": 1e-2, "fp8": 2e-2}
+TOL = {"fp32": 1e-5, "bf16": 1e-2, "fp8": 2e-2, "w4": 2e-2, "a8w4": 2e-2}
+
+
+# rel-L2 bound of each quantized reference vs the fp32 golden output (SMALL shape)
+GOLDEN_BOUND = {"bf16": 1e-2, "fp8": 1e-1, "w4": 0.3, "a8w4": 0.3}
 
 
 def _dist():
@@ -69,8 +73,7 @@ def test_local_matches_distributed(route, numerics):
     if rank == 0:  # one invalid slot exercises skipping
         ids = ids.clone()
         ids[0, -1] = -1
-    fp8 = ref.fp8_dtype(device) if numerics == "fp8" else None
-    rank_w = ref.make_rank_weights(rank, world, shape, device=device, fp8=fp8)
+    rank_w = ref.make_rank_weights(rank, world, shape, device=device, numerics=numerics)
     local = ref.reference_local(x, w, ids, shape, numerics)
     distributed = ref.reference_distributed(x, w, ids, shape, rank_w, numerics)
     err_out = ref.rel_l2(distributed.out, local.out)
@@ -81,9 +84,38 @@ def test_local_matches_distributed(route, numerics):
     if numerics != "fp32":
         # Quantized references stay close to the fp32 golden value.
         golden = ref.reference_local(x, w, ids, shape, "fp32")
-        # fp8 F1 (4 e4m3 roundings: x, w1, hidden, w2) measured ~6.9e-2 at the SMALL shape.
-        bound = 1e-2 if numerics == "bf16" else 1e-1
+        # fp8 F1 (4 e4m3 roundings: x, w1, hidden, w2) measured ~6.9e-2 at the SMALL shape; MXFP4 weights (rel-L2
+        # quant error ~0.116 per weight) ~0.2.
+        bound = GOLDEN_BOUND[numerics]
         assert ref.rel_l2(local.out, golden.out) < bound
+
+
+def test_mxfp4_quant_known_values():
+    """aiter per_1x32 MXFP4: scale = ceil_pow2(amax / 6) (E8M0), e2m1 round-to-nearest-even, low nibble first."""
+    _, _, device = _dist()
+    x = torch.tensor([[0.0, 0.25, 0.3, -0.75, 1.25, 2.5, 5.0, 7.0] * 4], device=device)
+    q, s = ref.quant_mxfp4(x)
+    assert s.tolist() == [[128]]  # ceil_pow2(7 / 6) = 2
+    assert ref.dequant_mxfp4(q, s)[0, :8].tolist() == [0.0, 0.0, 0.0, -1.0, 1.0, 2.0, 4.0, 8.0]
+    assert q[0, 0].item() == 0x00 and q[0, 1].item() == (0x9 << 4) | 0x0  # -0.5 (code 0x9) in the high nibble
+    # zero block: E8M0 0 (2**-127), all zero codes
+    z, zs = ref.quant_mxfp4(torch.zeros((1, 32), device=device))
+    assert zs.item() == 0 and not bool(z.any())
+
+
+def test_mx_fp8_scales():
+    """a8w4 activation (RoundUp vs 448) and hidden (nearest pow2, 2**8 headroom) E8M0 conventions."""
+    _, _, device = _dist()
+    f8 = ref.fp8_dtype(device)
+    x = torch.zeros((1, 64), device=device)
+    x[0, 0], x[0, 32] = 400.0, 500.0
+    _, s = ref.quant_mxfp8_act(x, f8)
+    assert s.tolist() == [[127, 128]]  # 400 / 448 -> 2**0; 500 / 448 -> 2**1
+    h = torch.zeros((1, 64), device=device)
+    h[0, 0], h[0, 32] = 1.4, 1.6  # round_pow2: 1 and 2 -> e8m0 = 127 - 8, 128 - 8
+    q, s = ref.quant_mxfp8_h(h, f8)
+    assert s.tolist() == [[119, 120]]
+    assert float(ref.dequant_mxfp8(q, s)[0, 0]) == 1.375 and float(ref.dequant_mxfp8(q, s)[0, 32]) == 1.625
 
 
 def test_interleave_gate_up_roundtrip():

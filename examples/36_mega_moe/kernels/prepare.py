@@ -5,8 +5,9 @@ Prepare (plan §5.1): quant, local histogram, on-device count exchange, plan.
 
 Per call, on every rank (no host sync, graph-capturable):
 
-1. ``quant``: fp8 F1 rows (per-token scale, bit-identical to ``common.reference.quant_fp8_rowwise``);
-   bf16 rows pass through.
+1. ``quant``: fp8 F1 rows (per-token scale, bit-identical to ``common.reference.quant_fp8_rowwise``; also the
+   activations of ``w4``), or fp8 rows with one E8M0 scale per 32 columns (``a8w4``, :func:`quant_mxfp8`,
+   bit-identical to ``common.reference.quant_mxfp8_act``); bf16 rows pass through.
 2. Sort the ``(token, k)`` entries stably by global expert id (``-1`` last): entries of one destination
    and one expert become contiguous, in (token, k) order. Histogram ``cnt[E]`` = this rank's count row.
 3. ``_count_exchange_kernel``: bump the epoch, write the count row into ``count_mat[rank]`` on every
@@ -78,6 +79,40 @@ def quant_fp8(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor):
         fmax = float(torch.finfo(q.dtype).max)
         inv = float(torch.tensor(1.0 / fmax, dtype=torch.float32))
         _quant_fp8_kernel[(T,)](x, q, scale, H, FMAX=fmax, INV_FMAX=inv, BLOCK_H=triton.next_power_of_2(H), num_warps=8)
+
+
+@triton.jit
+def _quant_mxfp8_kernel(x_ptr, q_ptr, s_ptr, H: tl.constexpr, NG_P2: tl.constexpr, FMAX: tl.constexpr,
+                        INV_FMAX: tl.constexpr):  # fmt: skip
+    """One row: fp8 + E8M0 per 32 columns, FlyDSL's prepare quant (``common.reference.quant_mxfp8_act``):
+    ``e = ceil_pow2(max(amax, 1e-10) * fp32(1/448))``, ``q = fp8_rne(x * 2**(127 - e))``."""
+    NG: tl.constexpr = H // 32
+    row = tl.program_id(0).to(tl.int64)
+    g = tl.arange(0, NG_P2)
+    gm = g < NG
+    offs = g[:, None] * 32 + tl.arange(0, 32)[None, :]
+    x = tl.load(x_ptr + row * H + offs, mask=gm[:, None], other=0.0).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-10)
+    bits = (amax * INV_FMAX).to(tl.int32, bitcast=True)
+    e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    e = tl.minimum(e, 254)
+    qs = ((254 - e) << 23).to(tl.float32, bitcast=True)
+    q = round_e4m3_rne(tl.minimum(tl.maximum(x * qs[:, None], -FMAX), FMAX))
+    tl.store(q_ptr + row * H + offs, q.to(q_ptr.dtype.element_ty), mask=gm[:, None])
+    tl.store(s_ptr + row * NG + g, e.to(tl.uint8), mask=gm)
+
+
+def quant_mxfp8(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor):
+    """``x [T, H]`` bf16 -> ``q`` fp8 e4m3fn ``[T, H]`` and ``scale`` uint8 E8M0 ``[T, H // 32]`` (a8w4)."""
+    T, H = x.shape
+    if q.dtype != torch.float8_e4m3fn:
+        raise NotImplementedError("round_e4m3_rne assumes OCP e4m3fn (gfx950)")
+    assert H % 32 == 0 and scale.dtype == torch.uint8 and scale.shape == (T, H // 32) and scale.is_contiguous()
+    if T:
+        fmax = float(torch.finfo(q.dtype).max)
+        inv = float(torch.tensor(1.0 / fmax, dtype=torch.float32))
+        ng = triton.next_power_of_2(H // 32)
+        _quant_mxfp8_kernel[(T,)](x, q, scale, H=H, NG_P2=ng, FMAX=fmax, INV_FMAX=inv, num_warps=8)
 
 
 @triton.jit

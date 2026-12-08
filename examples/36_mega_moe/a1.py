@@ -14,6 +14,10 @@ CONTRACT.md. Flag protocol: kernels/flags.py, kernels/prepare.py.
     torchrun --nproc_per_node=4 a1.py --shape small --tokens 256 --route all --numerics bf16 --replays 1,2,1000
     torchrun --nproc_per_node=4 a1.py --shape dsv4 --tokens 1024 --route uniform --numerics fp8 --gemm triton
 
+Numerics (common/reference.py): bf16, fp8 (per-token fp8 x, per-channel fp8 weights), w4 (per-token fp8 x, MXFP4
+weights), a8w4 (fp8 x with 1x32 E8M0 scales, MXFP4 weights, hidden requantized per 1x32: FlyDSL MegaMoEV2's a8w4).
+w4 and a8w4 need ``--gemm triton``.
+
 ``--stage1 fused`` (Variant A2, needs ``--gemm triton``) replaces dispatch -> wait_dispatch -> gemm1 with one
 persistent kernel (kernels/stage1_fused.py): producer programs copy rows and raise per-m-tile flags, consumer
 programs run GEMM1 tiles as soon as their m-tile is complete.
@@ -40,7 +44,7 @@ from kernels.combine import combine, notify_scatter_done  # noqa: E402
 from kernels.dispatch import dispatch, wait_dispatch  # noqa: E402
 from kernels.flags import SyncState  # noqa: E402
 from kernels.gemm_torch import TorchGemm  # noqa: E402
-from kernels.prepare import Plan, prepare, quant_fp8  # noqa: E402
+from kernels.prepare import Plan, prepare, quant_fp8, quant_mxfp8  # noqa: E402
 
 BM = 128
 DEBUG_SYNC = os.environ.get("A1_DEBUG_SYNC") == "1"  # sync + print between stages
@@ -51,13 +55,23 @@ STAGE1_STAMPS = os.environ.get("A1_STAGE1_STAMPS") == "1"  # per-program s_memre
 
 
 class Recv:
-    """Receive buffers of CONTRACT.md on the symmetric heap. ``x`` is an int32 view of the rows."""
+    """Receive buffers of CONTRACT.md on the symmetric heap. ``x`` is an int32 view of the rows.
 
-    def __init__(self, ctx, max_rows, hidden, fp8):
+    ``scale``: fp32 [MAX_ROWS] (one scale per row), or for ``block_scale`` (a8w4) an int32 [MAX_ROWS, H / 128] view
+    of the H / 32 E8M0 bytes of each row (``scale_rows``: the uint8 view GEMM1 reads).
+    """
+
+    def __init__(self, ctx, max_rows, hidden, fp8, block_scale: bool = False):
         elt = 1 if fp8 is not None else 2
         self.x = ctx.zeros((max_rows, hidden * elt // 4), dtype=torch.int32)
-        self.scale = ctx.zeros(max_rows, dtype=torch.float32)
-        self.scale.fill_(1.0)
+        if block_scale:
+            assert hidden % 128 == 0
+            self.scale = ctx.zeros((max_rows, hidden // 128), dtype=torch.int32)  # E8M0 0 = 2**-127, never NaN
+            self.scale_rows = self.scale.view(torch.uint8)
+        else:
+            self.scale = ctx.zeros(max_rows, dtype=torch.float32)
+            self.scale.fill_(1.0)
+            self.scale_rows = self.scale
         self.src = ctx.zeros(max_rows, dtype=torch.int32)
         self.src.fill_(-1)
         self.weight = ctx.zeros(max_rows, dtype=torch.float32)
@@ -77,21 +91,33 @@ class TritonGemm:
         from kernels import gemm2 as g2
 
         self.g1, self.g2, self.shape, self.sync = g1, g2, shape, sync
-        fp8 = numerics == "fp8"
-        w1 = weights.w1_q if fp8 else weights.w1
-        self.w1 = ref.interleave_gate_up(w1)
-        self.w1_scale = ref.interleave_gate_up(weights.w1_scale[..., None]).squeeze(-1).contiguous() if fp8 else None
-        self.w2 = (weights.w2_q if fp8 else weights.w2).contiguous()
-        self.w2_scale = weights.w2_scale.contiguous() if fp8 else None
-        self.cfg1 = g1.DEFAULT_FP8 if fp8 else g1.DEFAULT_BF16
-        self.cfg2 = g2.DEFAULT_FP8 if fp8 else g2.DEFAULT_BF16
+        self.qm = {"bf16": g1.QM_BF16, "fp8": g1.QM_FP8, "w4": g1.QM_W4, "a8w4": g1.QM_A8W4}[numerics]
+        H, inter = shape.hidden, shape.inter
+        self.cfg1 = g1.fit_config(g1.default_config(self.qm), H, inter)
+        self.cfg2 = g2.fit_config(g2.default_config(self.qm), H, inter)
+        if self.qm == g1.QM_BF16:
+            self.w1, self.w1_scale = ref.interleave_gate_up(weights.w1), None
+            self.w2, self.w2_scale = weights.w2.contiguous(), None
+        elif self.qm == g1.QM_FP8:
+            self.w1 = ref.interleave_gate_up(weights.w1_q)
+            self.w1_scale = ref.interleave_gate_up(weights.w1_scale[..., None]).squeeze(-1).contiguous()
+            self.w2, self.w2_scale = weights.w2_q.contiguous(), weights.w2_scale.contiguous()
+        else:  # MXFP4: packed e2m1 + E8M0 (interleaved like the rows; preshuffled if the config asks for it)
+            assert weights.mx
+            self.w1 = ref.interleave_gate_up(weights.w1_q)
+            w1s = ref.interleave_gate_up(weights.w1_scale)
+            self.w1_scale = g1.swizzle_mx_scale(w1s) if self.cfg1.SWIZZLE_SCALE else w1s
+            self.w2 = weights.w2_q.contiguous()
+            w2s = weights.w2_scale.contiguous()
+            self.w2_scale = g1.swizzle_mx_scale(w2s) if self.cfg2.SWIZZLE_SCALE else w2s
         self.g2_local = os.environ.get("A1_G2_LOCAL") == "1"  # experiment: no scatter (timing only, output wrong)
-        self.ws = g1.Gemm1Workspace(max_rows, shape.inter, self.cfg1.BLOCK_N, device) if fp8 else None
+        two_pass = self.qm in (g1.QM_FP8, g1.QM_W4)
+        self.ws = g1.Gemm1Workspace(max_rows, inter, self.cfg1.BLOCK_N, device) if two_pass else None
 
     def gemm1(self, recv, plan, h, h_scale):
         self.g1.gemm1(
             recv.x_rows,
-            recv.scale,
+            recv.scale_rows,
             self.w1,
             self.w1_scale,
             plan.tile_expert,
@@ -164,27 +190,38 @@ class A1Layer:
         if payload == "fp8" and gemm != "triton":
             raise NotImplementedError("fp8 combine payload needs --gemm triton")
         self.payload = payload
-        if numerics not in ("bf16", "fp8"):
-            raise ValueError(f"A1 supports bf16 and fp8, not {numerics}")
+        if numerics not in ("bf16", "fp8") + ref.MX_NUMERICS:
+            raise ValueError(f"A1 supports bf16, fp8, w4 and a8w4, not {numerics}")
+        if numerics in ref.MX_NUMERICS and gemm != "triton":
+            raise NotImplementedError(f"{numerics} needs --gemm triton")
         self.ctx, self.shape, self.numerics, self.max_tokens = ctx, shape, numerics, max_tokens
         self.rank, self.world = ctx.get_rank(), ctx.get_num_ranks()
         device = ctx.get_device()
         L, K, H, I = shape.local_experts(self.world), shape.topk, shape.hidden, shape.inter
-        self.fp8 = ref.fp8_dtype(device) if numerics == "fp8" else None
+        self.fp8 = ref.fp8_dtype(device) if numerics != "bf16" else None  # fp8 activations
+        self.block_scale = numerics == "a8w4"  # 1x32 E8M0 activation scales
         self.max_rows = -(-(self.world * max_tokens * K + L * (BM - 1)) // BM) * BM
         self.max_tiles = self.max_rows // BM
         self.programs = dispatch_programs
 
         self.sync = SyncState(ctx, timeout_us)
         self.plan = Plan(self.world, shape, max_tokens, self.max_tiles, BM, device, ctx)
-        self.recv = Recv(ctx, self.max_rows, H, self.fp8)
+        self.recv = Recv(ctx, self.max_rows, H, self.fp8, block_scale=self.block_scale)
         if payload == "fp8":  # fp8 rows + one fp32 scale per 128 columns (7,392 B/row for H = 7168)
             self.combine_buf = ctx.zeros((max_tokens * K, H), dtype=torch.float8_e4m3fn)
             self.combine_scale = ctx.zeros((max_tokens * K, H // 128), dtype=torch.float32)
         else:
             self.combine_buf = ctx.zeros((max_tokens * K, H), dtype=torch.bfloat16)
             self.combine_scale = None
-        if self.fp8 is not None:
+        if self.block_scale:
+            from kernels.gemm1 import h_scale_swizzled
+
+            self.xq = torch.zeros((max_tokens, H), dtype=self.fp8, device=device)
+            self.xs = torch.zeros((max_tokens, H // 128), dtype=torch.int32, device=device)  # E8M0 bytes, int32 view
+            self.h = torch.zeros((self.max_rows, I), dtype=self.fp8, device=device)
+            hs_shape = (self.max_rows // 32, I) if h_scale_swizzled(I) else (self.max_rows, I // 32)
+            self.h_scale = torch.zeros(hs_shape, dtype=torch.uint8, device=device)
+        elif self.fp8 is not None:
             self.xq = torch.zeros((max_tokens, H), dtype=self.fp8, device=device)
             self.xs = torch.zeros(max_tokens, dtype=torch.float32, device=device)
             self.h = torch.zeros((self.max_rows, I), dtype=self.fp8, device=device)
@@ -192,7 +229,7 @@ class A1Layer:
         else:
             self.h = torch.zeros((self.max_rows, I), dtype=torch.bfloat16, device=device)
             self.h_scale = None
-        self.weights = weights or ref.make_rank_weights(self.rank, self.world, shape, fp8=self.fp8, device=device)
+        self.weights = weights or ref.make_rank_weights(self.rank, self.world, shape, numerics=numerics, device=device)
         if gemm == "torch":
             self.gemm = TorchGemm(self.weights, shape, numerics, BM, self.max_rows, device, capturable=capturable)
         elif gemm == "triton":
@@ -217,7 +254,10 @@ class A1Layer:
         rec.start("fill_quant")
         self.recv.src.fill_(-1)
         self.recv.weight.zero_()
-        if self.fp8 is not None:
+        if self.block_scale:
+            quant_mxfp8(x, self.xq[:T], self.xs[:T].view(torch.uint8))
+            xw, xs = self.xq[:T].view(torch.int32), self.xs[:T]
+        elif self.fp8 is not None:
             quant_fp8(x, self.xq[:T], self.xs[:T])
             xw, xs = self.xq[:T].view(torch.int32), self.xs[:T]
         else:
@@ -331,10 +371,11 @@ def check_stages(layer, inputs):
         g = ids.reshape(-1).long()[j]
         bad += int((g // L != rank).sum()) + int((g % L != tile_e[s_of == s]).sum())
         bad += int((layer.recv.weight[sel] != w.reshape(-1)[j]).sum())
-        if layer.fp8 is not None:
-            q, sc = ref.quant_fp8_rowwise(x, layer.fp8)
+        if layer.fp8 is not None:  # rows and scale bytes bit-identical to the source quant
+            q, sc = ref.quant_act(x, layer.numerics, layer.fp8)
             bad += int((layer.recv.x_rows[sel].view(torch.uint8) != q[t].view(torch.uint8)).any(1).sum())
-            bad += int((layer.recv.scale[sel] != sc[t]).sum())
+            got = layer.recv.scale_rows[sel]
+            bad += int((got != sc[t]).reshape(got.shape[0], -1).any(1).sum())
         else:
             bad += int((layer.recv.x_rows[sel] != x[t]).any(1).sum())
     # ordering inside each expert segment: per source, (token, k) ascending; source-major unless interleaved
@@ -438,14 +479,16 @@ def run_graph(layer, shape, tokens, route, numerics_tol, replays, seed, ref_mode
     return results
 
 
-TOL = {"bf16": 1e-2, "fp8": 2e-2}  # vs the reference with the same numerics
+# vs the reference with the same numerics. a8w4 requantizes h from fp32 like the reference (fp8/w4 go through a bf16
+# scratch h, ~2^-9 apart), so it tracks it closely: measured <= 3e-3 (EP2, SMALL and 1024x256, bf16 or fp8 payload).
+TOL = {"bf16": 1e-2, "fp8": 2e-2, "w4": 2e-2, "a8w4": 1e-2}
 # fp8 combine payload: the reference models the same quantization, but GEMM2 rows that differ by ~1% (fp8 GEMM1
 # path) often round to neighbouring e4m3 steps (6.25% apart), so the payload disagrees by ~2-3% (DSV4 EP8: 2.4e-2).
 TOL_FP8_PAYLOAD = 4e-2
 
 
 def tolerance(numerics: str, payload: str) -> float:
-    return TOL_FP8_PAYLOAD if payload == "fp8" else TOL[numerics]
+    return TOL_FP8_PAYLOAD if payload == "fp8" and numerics != "a8w4" else TOL[numerics]
 
 
 def parse_args():
@@ -453,7 +496,7 @@ def parse_args():
     p.add_argument("--shape", default="small", help="small, dsv4, or hidden,inter,experts,topk")
     p.add_argument("--tokens", default="256", help="tokens per rank, or a comma list (one per rank)")
     p.add_argument("--route", default="uniform", help=f"one of {ROUTES} or 'all'")
-    p.add_argument("--numerics", default="bf16", help="bf16, fp8 or 'all'")
+    p.add_argument("--numerics", default="bf16", help="bf16, fp8, w4, a8w4 (comma list) or 'all'")
     p.add_argument("--gemm", choices=("torch", "triton"), default="torch")
     p.add_argument("--capturable", action="store_true", help="torch GEMM without host sync (small shapes)")
     p.add_argument("--replays", default="", help="comma list of graph replay counts, e.g. 1,2,1000")
@@ -469,7 +512,10 @@ def parse_args():
     p.add_argument("--s1-block-w", type=int, default=0, help="fused stage1: int32 columns per copy block (0: auto)")
     p.add_argument("--fence", choices=("1w", "all"), default="1w", help="fused stage1: fences in one or all waves")
     p.add_argument("--s1-programs", type=int, default=0, help="fused stage1 grid (default: GEMM1 config)")
+    p.add_argument("--s1-warps", type=int, default=0, help="fused stage1: num_warps (default: GEMM1 config)")
+    p.add_argument("--s1-nonk", type=int, default=0, help="fused stage1: matrix_instr_nonkdim (default: config)")
     p.add_argument("--ref", choices=("local", "dist", "auto"), default="auto")
+    p.add_argument("--golden", action="store_true", help="also report rel-L2 vs the fp32 reference (no rounding)")
     p.add_argument("--heap", type=int, default=0, help="heap size in GiB (default: from the shape)")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--timeout-us", type=int, default=10_000_000, help="bound of every device spin")
@@ -494,7 +540,7 @@ def main():
         world, [int(t) for t in args.tokens.split(",")] if "," in args.tokens else int(args.tokens)
     )
     routes = ROUTES if args.route == "all" else args.route.split(",")
-    numerics_list = ("bf16", "fp8") if args.numerics == "all" else args.numerics.split(",")
+    numerics_list = ("bf16", "fp8", "w4", "a8w4") if args.numerics == "all" else args.numerics.split(",")
     ref_mode = (
         args.ref if args.ref != "auto" else ("dist" if args.shape == "dsv4" and args.payload == "bf16" else "local")
     )
@@ -512,6 +558,9 @@ def main():
             "rows": args.s1_rows,
             "fence_1w": args.fence == "1w",
             "block_w": args.s1_block_w,
+            "gemm_overrides": {
+                k: v for k, v in (("num_warps", args.s1_warps), ("matrix_instr_nonkdim", args.s1_nonk)) if v
+            },
         }
         layer = A1Layer(
             ctx,
@@ -544,12 +593,18 @@ def main():
                 if os.environ.get("A1_STAGE1_TIMING_ONLY"):
                     row["s1_dbg"] = int(os.environ["A1_STAGE1_TIMING_ONLY"])
                 row["s1_resources"] = layer.s1.resources
+                row["s1_cfg"] = f"w{layer.s1.cfg.num_warps}/k{layer.s1.cfg.matrix_instr_nonkdim}"
             log(f"{route}: stage checks")
             row.update(check_stages(layer, inputs))
             log(f"{route}: reference ({ref_mode})")
             rr = reference(layer, x, w, ids, ref_mode, cache)
             log(f"{route}: timing")
             row.update(compare(layer, out, rr, ids))
+            if args.golden:
+                gold = ref.reference_local(x, w, ids, shape, "fp32", cache={})
+                row["golden_rel_l2"] = ref.rel_l2(out, gold.out)
+                row["ref_golden_rel_l2"] = ref.rel_l2(rr.out, gold.out)
+                del gold
             row["ok"] = row["stages_ok"] and row["out_rel_l2"] <= tolerance(numerics, args.payload)
             if args.iters:
                 row["stage_ms"] = time_stages(layer, x, w, ids, args.iters)
