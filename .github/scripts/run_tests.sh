@@ -94,7 +94,7 @@ EXIT_CODE=0
     echo \"Installing iris using method: $INSTALL_METHOD\"
     $INSTALL_CMD
     
-    # Sort the files: unittests share one pytest session per rank count, since
+    # Split the files: unittests share one pytest session per rank count, since
     # starting torchrun and initializing every rank per file costs about a
     # third of the run. Files that set iris-ci-env, or carry an
     # '# iris-ci-isolate' line (they need a fresh process, e.g. a fresh
