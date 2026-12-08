@@ -8,7 +8,10 @@ scale, GEMM1 output requantized per row). All cross-rank buffers live on the iri
 ## Receive side (destination rank d), written by dispatch, read by GEMM1/GEMM2
 
 Rows are grouped by local expert; each expert's segment starts at a multiple of `BM` (padded).
-Inside a segment rows are ordered by (source rank, token, k).
+Inside a segment, each source's rows are in (token, k) order, and sources are interleaved round-robin: round i
+holds the i-th row of every source that has one, in source order (`prepare(..., interleave=True)`, the default).
+With source-major order instead (`interleave=False`), the GEMM2 tiles in flight all send to one source over one
+link; at EP8, 8192 tokens/rank, fp8 that made GEMM2 + scatter 2.8-6.6 ms instead of 1.9-2.0 ms.
 
 | buffer | shape / dtype | meaning |
 |---|---|---|

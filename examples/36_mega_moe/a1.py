@@ -79,6 +79,7 @@ class TritonGemm:
         self.w2_scale = weights.w2_scale.contiguous() if fp8 else None
         self.cfg1 = g1.DEFAULT_FP8 if fp8 else g1.DEFAULT_BF16
         self.cfg2 = g2.DEFAULT_FP8 if fp8 else g2.DEFAULT_BF16
+        self.g2_local = os.environ.get("A1_G2_LOCAL") == "1"  # experiment: no scatter (timing only, output wrong)
         self.ws = g1.Gemm1Workspace(max_rows, shape.inter, self.cfg1.BLOCK_N, device) if fp8 else None
 
     def gemm1(self, recv, plan, h, h_scale):
@@ -97,6 +98,21 @@ class TritonGemm:
         )
 
     def gemm2_scatter(self, sync, recv, plan, h, h_scale, combine_buf):
+        if self.g2_local:
+            if not hasattr(self, "_g2_out"):
+                self._g2_out = torch.empty(h.shape[0], combine_buf.shape[1], dtype=torch.bfloat16, device=h.device)
+            self.g2.gemm2(
+                h,
+                h_scale,
+                self.w2,
+                self.w2_scale,
+                plan.tile_expert,
+                plan.num_tiles,
+                recv.weight,
+                out=self._g2_out,
+                config=self.cfg2,
+            )
+            return
         self.g2.gemm2(
             h,
             h_scale,
@@ -125,7 +141,9 @@ class A1Layer:
         dispatch_programs: int = 16,
         timeout_us: int = 10_000_000,
         weights=None,
+        interleave: bool = True,
     ):
+        self.interleave = interleave
         if numerics not in ("bf16", "fp8"):
             raise ValueError(f"A1 supports bf16 and fp8, not {numerics}")
         self.ctx, self.shape, self.numerics, self.max_tokens = ctx, shape, numerics, max_tokens
@@ -174,7 +192,7 @@ class A1Layer:
         else:
             xw, xs = x.view(torch.int32), None
         rec.next("prepare")
-        prepare(self.sync, self.plan, self.shape, ids, BM)
+        prepare(self.sync, self.plan, self.shape, ids, BM, interleave=self.interleave)
         rec.next("dispatch")
         dispatch(self.sync, self.plan, xw, xs, weights, self.recv, programs=self.programs)
         rec.next("wait_dispatch")
@@ -279,10 +297,16 @@ def check_stages(layer, inputs):
             bad += int((layer.recv.scale[sel] != sc[t]).sum())
         else:
             bad += int((layer.recv.x_rows[sel] != x[t]).any(1).sum())
-    # ordering inside each expert segment: (source, token, k) ascending
+    # ordering inside each expert segment: per source, (token, k) ascending; source-major unless interleaved
     key = src[rows_idx]
     same_e = tile_e[1:] == tile_e[:-1]
-    bad += int(((key[1:] <= key[:-1]) & same_e).sum())
+    if layer.interleave:
+        order = torch.argsort(tile_e * world + s_of, stable=True)
+        ke, ks, kk = tile_e[order], s_of[order], key[order]
+        same = (ke[1:] == ke[:-1]) & (ks[1:] == ks[:-1])
+        bad += int(((kk[1:] <= kk[:-1]) & same).sum())
+    else:
+        bad += int(((key[1:] <= key[:-1]) & same_e).sum())
     res["row_errors"] = bad
     res["stages_ok"] = res["plan_counts_ok"] and bad == 0 and res["rows_received"] == expect_rows
     return res
@@ -376,6 +400,7 @@ def parse_args():
     p.add_argument("--replays", default="", help="comma list of graph replay counts, e.g. 1,2,1000")
     p.add_argument("--iters", type=int, default=5, help="timed eager calls per config")
     p.add_argument("--dispatch-programs", type=int, default=16)
+    p.add_argument("--no-interleave", action="store_true", help="source-major rows inside expert segments")
     p.add_argument("--ref", choices=("local", "dist", "auto"), default="auto")
     p.add_argument("--heap", type=int, default=0, help="heap size in GiB (default: from the shape)")
     p.add_argument("--seed", type=int, default=1234)
@@ -407,7 +432,16 @@ def main():
     ok_all = True
     for numerics in numerics_list:
         log(f"building layer {numerics}")
-        layer = A1Layer(ctx, shape, max(tokens), numerics, args.gemm, args.capturable, args.dispatch_programs)
+        layer = A1Layer(
+            ctx,
+            shape,
+            max(tokens),
+            numerics,
+            args.gemm,
+            args.capturable,
+            args.dispatch_programs,
+            interleave=not args.no_interleave,
+        )
         log("layer ready")
         cache = {}
         for route in routes:

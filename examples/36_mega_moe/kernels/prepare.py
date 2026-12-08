@@ -123,8 +123,13 @@ class Plan:
         self.num_tiles = torch.zeros(1, dtype=torch.int32, device=device)
 
 
-def prepare(sync, plan: Plan, shape, ids: torch.Tensor, bm: int):
-    """Steps 2-4 above (quant is separate: :func:`quant_fp8`). ``ids``: [T, K] int32 global expert ids."""
+def prepare(sync, plan: Plan, shape, ids: torch.Tensor, bm: int, interleave: bool = True):
+    """Steps 2-4 above (quant is separate: :func:`quant_fp8`). ``ids``: [T, K] int32 global expert ids.
+
+    ``interleave``: inside an expert segment, rows go round-robin over sources (round i holds the i-th row of every
+    source that has one, in source order) instead of source-major. Then every GEMM2 tile sends rows to all sources
+    at once instead of one source (one link) at a time.
+    """
     world, rank = sync.world, sync.rank
     E, L = shape.experts, shape.local_experts(world)
     device = ids.device
@@ -163,7 +168,15 @@ def prepare(sync, plan: Plan, shape, ids: torch.Tensor, bm: int):
     i = torch.arange(n, device=device)
     g = skey.clamp(max=E - 1)
     plan.perm[:n].copy_(perm)
-    plan.dst_row[:n].copy_(my_base[g] + (i - bstart[skey]))
+    i_local = i - bstart[skey]  # index of the entry within (this rank, expert)
+    if interleave:
+        Cg = C.permute(1, 2, 0).reshape(E, world)[g]  # [n, world]: every source's count for the entry's (dst, e)
+        before = torch.arange(world, device=device) < rank
+        il = i_local[:, None]
+        pos = torch.minimum(Cg, il).sum(1) + ((Cg > il) & before).sum(1)
+        plan.dst_row[:n].copy_(seg_base.reshape(-1)[g] + pos)
+    else:
+        plan.dst_row[:n].copy_(my_base[g] + i_local)
     dst_cnt = cnt[:E].view(world, L).sum(1)
     plan.dst_start[1:].copy_(dst_cnt.cumsum(0))
 
