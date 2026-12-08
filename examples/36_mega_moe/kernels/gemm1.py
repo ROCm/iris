@@ -230,11 +230,20 @@ def gemm1_tile(
     # w1 row of output column c (gate); up is +GU_GROUP.
     w_row_g = (offs_bn // 16) * 32 + offs_bn % 16
     expert = expert.to(tl.int64)
-    rows = pid_m.to(tl.int64) * BLOCK_M + offs_bm
+    row0 = pid_m.to(tl.int64) * BLOCK_M
+    rows = row0 + offs_bm
     col0 = pid_n * BLOCK_N
     wrow_g = expert * (2 * I) + (col0 // 16) * 32 + w_row_g  # [BLOCK_N]
-
-    a_ptrs = x_ptr + rows[:, None] * H + offs_k[None, :]
+    # x and x_scale may be views of the > 2 GB symmetric heap (fused stage1). The AMD backend only canonicalizes pointer
+    # arguments specialized as < 2 GB (tt.pointer_range=32), so loop-carried pointer tensors into the heap stay global
+    # loads: for the async copies to LDS, global_load_lds with a ds_bpermute address shuffle and an exec-masked branch
+    # per instruction (+30 VGPRs). a8w4 GEMM1 alone: 2.29 -> 2.62 ms with x in a 3 GiB buffer. Addressing every K step
+    # as splat(64-bit scalar tile base) + int32 offsets of known small range lets ConvertToBufferOps use buffer loads
+    # (2.31 ms). w4 keeps the loop-carried pointers: with buffer loads for A its EP8 fused stage1 was ~0.15 ms slower
+    # (its GEMM alone unchanged; it slowed only next to the producer copies).
+    x_tile = x_ptr + row0 * H
+    xs_tile = x_scale_ptr + row0 * (H // 32 if QM == 3 else 1)
+    a_offs = offs_bm[:, None] * H + offs_k[None, :]
     if QM >= 2:
         tl.static_assert(FUSED_DOT, "MXFP4 GEMM1 needs FUSED_DOT")
         # MXFP4 w1: rows 2*col0 .. 2*col0 + 2*BLOCK_N (gate/up groups of 16), packed e2m1 along K + E8M0 per 32
@@ -250,21 +259,24 @@ def gemm1_tile(
         else:
             bs_ptrs = w1_scale_ptr + wrow[:, None] * (H // 32) + offs_ks[None, :]  # [2 * BLOCK_N, BLOCK_K / 32]
             BS_STEP: tl.constexpr = BLOCK_K // 32
-        as_ptrs = x_scale_ptr + rows[:, None] * (H // 32) + offs_ks[None, :]  # a8w4: [BLOCK_M, BLOCK_K / 32]
+        as_offs = offs_bm[:, None] * (H // 32) + offs_ks[None, :]  # a8w4: [BLOCK_M, BLOCK_K / 32]
+        a_ptrs = x_ptr + rows[:, None] * H + offs_k[None, :]  # w4
         acc = tl.zeros((BLOCK_M, 2 * BLOCK_N), dtype=tl.float32)
-        for _k in range(0, H // BLOCK_K):
-            a = tl.load(a_ptrs)
+        for k in range(0, H // BLOCK_K):
+            if QM == 3:
+                a = tl.load(x_tile + k * BLOCK_K + a_offs)
+            else:
+                a = tl.load(a_ptrs)
+                a_ptrs += BLOCK_K
             b = tl.load(b_ptrs)
             bs = tl.load(bs_ptrs)
             if SWZ:
                 bs = unswizzle_mx_scale(bs, 2 * BLOCK_N, BLOCK_K // 32)
             if QM == 3:
-                xs_k = tl.load(as_ptrs)
+                xs_k = tl.load(xs_tile + k * (BLOCK_K // 32) + as_offs)
                 acc = tl.dot_scaled(a, xs_k, "e4m3", b, bs, "e2m1", acc, fast_math=True)
-                as_ptrs += BLOCK_K // 32
             else:
                 acc = tl.dot_scaled(a, None, "e4m3", b, bs, "e2m1", acc, fast_math=True)
-            a_ptrs += BLOCK_K
             b_ptrs += BLOCK_K // 2
             bs_ptrs += BS_STEP
         if QM == 2:
@@ -280,14 +292,13 @@ def gemm1_tile(
         wrow = expert * (2 * I) + 2 * col0 + offs_b2
         b_ptrs = w1_ptr + wrow[None, :] * H + offs_k[:, None]
         acc = tl.zeros((BLOCK_M, 2 * BLOCK_N), dtype=tl.float32)
-        for _k in range(0, H // BLOCK_K):
-            a = tl.load(a_ptrs)
+        for k in range(0, H // BLOCK_K):
+            a = tl.load(x_tile + k * BLOCK_K + a_offs)
             b = tl.load(b_ptrs)
             acc = tl.dot(a, b, acc)
-            a_ptrs += BLOCK_K
             b_ptrs += BLOCK_K
         if QM == 1:
-            xs = tl.load(x_scale_ptr + rows)
+            xs = tl.load(xs_tile + offs_bm)
             ws = tl.load(w1_scale_ptr + wrow)
             acc = acc * xs[:, None] * ws[None, :]
         acc4 = tl.reshape(acc, (BLOCK_M, BLOCK_N // 16, 2, 16))
@@ -299,17 +310,16 @@ def gemm1_tile(
         bu_ptrs = bg_ptrs + 16 * H
         acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for _k in range(0, H // BLOCK_K):
-            a = tl.load(a_ptrs)
+        for k in range(0, H // BLOCK_K):
+            a = tl.load(x_tile + k * BLOCK_K + a_offs)
             bg = tl.load(bg_ptrs)
             bu = tl.load(bu_ptrs)
             acc_g = tl.dot(a, bg, acc_g)
             acc_u = tl.dot(a, bu, acc_u)
-            a_ptrs += BLOCK_K
             bg_ptrs += BLOCK_K
             bu_ptrs += BLOCK_K
         if QM == 1:
-            xs = tl.load(x_scale_ptr + rows)
+            xs = tl.load(xs_tile + offs_bm)
             wsg = tl.load(w1_scale_ptr + wrow_g)
             wsu = tl.load(w1_scale_ptr + wrow_g + 16)
             acc_g = acc_g * xs[:, None] * wsg[None, :]
