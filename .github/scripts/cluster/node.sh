@@ -217,7 +217,7 @@ docker run -d --init --name "$NAME" \
     --network host --ipc host --shm-size 64G \
     --device /dev/kfd --device /dev/dri --device /dev/infiniband \
     --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit nofile=1048576:1048576 \
-    --ulimit core=0 -e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
+    --ulimit core=0:0 -e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 \
     --security-opt seccomp=unconfined \
     "${ionic_mounts[@]}" \
     -v "$PWD:$PWD" -v "$PWD:/iris_workspace" -w "$PWD" \
