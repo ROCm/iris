@@ -229,7 +229,14 @@ docker run -d --init --name "$NAME" \
 }
 rm -f "$run_err"
 
-docker logs -f "$NAME" 2>&1 &
+# The scheduler holds a step's output until the step ends, so the command's
+# output also goes, as it comes, to a file launch.sh follows: that is what
+# shows progress live. Each line is labelled with this node, as srun labels its own.
+if [ -n "${IRIS_CLUSTER_RESULTS:-}" ]; then
+    docker logs -f "$NAME" 2>&1 | sed -u "s/^/[$NODE] /" >>"$IRIS_CLUSTER_RESULTS/node$NODE.out" &
+else
+    docker logs -f "$NAME" 2>&1 &
+fi
 # In the background and waited on, so a TERM from a cancelled job runs the
 # trap now rather than after the container exits.
 rcfile=$(mktemp)

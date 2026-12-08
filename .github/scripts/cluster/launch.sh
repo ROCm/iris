@@ -157,7 +157,13 @@ run_job() {
     log="$LOGS/job-$JOB.log"
     echo "[launch] job $JOB: $nodes node(s), limit $time, log $log"
     touch "$log"
-    tail -n +1 -F "$log" 2>/dev/null &
+    # The job's log, plus each node's command output (node.sh), which the
+    # scheduler would otherwise hold until the step ends.
+    local outs=() n
+    for ((n = 0; n < nodes; n++)); do
+        outs+=("$IRIS_CLUSTER_RESULTS/node$n.out")
+    done
+    tail -q -n +1 -F "$log" "${outs[@]}" 2>/dev/null &
     tailer=$!
     TAILER=$tailer
     local unknown=0 placed="" planned="" detail reason bad_nodes=""
