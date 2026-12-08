@@ -137,14 +137,15 @@ def test_gemm1_gemm2_local(case, numerics):
 
 @pytest.mark.parametrize("numerics", ["w4", "a8w4"])
 def test_mx_default_configs_wide(numerics):
-    """The tuned MXFP4 configs at the DSV4 row width (preshuffled weight scales where the config asks for them)."""
+    """The tuned MXFP4 configs at the DSV4 row width (preshuffled weights / weight scales where the config asks)."""
     c = Case(WIDE, [0, 1, 127, 128, 129, 300, 0, 50], numerics)
     qm = g1mod.quant_mode(c.x.dtype, c.w1k.dtype, c.x_scale)
     cfg1 = g1mod.fit_config(g1mod.default_config(qm), WIDE.hidden, WIDE.inter)
     cfg2 = g2mod.fit_config(g2mod.default_config(qm), WIDE.hidden, WIDE.inter)
     w1s = swizzle_mx_scale(c.w1k_scale) if cfg1.SWIZZLE_SCALE else c.w1k_scale
     w2s = swizzle_mx_scale(c.w2k_scale) if cfg2.SWIZZLE_SCALE else c.w2k_scale
-    h, h_scale = gemm1(c.x, c.x_scale, c.w1k, w1s, c.tile_expert, c.num_tiles, WIDE.swiglu_limit, config=cfg1)
+    w1 = g1mod.preshuffle_w4(c.w1k) if cfg1.PRESHUF else c.w1k
+    h, h_scale = gemm1(c.x, c.x_scale, w1, w1s, c.tile_expert, c.num_tiles, WIDE.swiglu_limit, config=cfg1)
     out = gemm2(h, h_scale, c.w2k, w2s, c.tile_expert, c.num_tiles, c.weight, config=cfg2)
     torch.cuda.synchronize()
     h_ref, y_ref = c.expected()
@@ -152,6 +153,22 @@ def test_mx_default_configs_wide(numerics):
     tol_h, tol_y = TOL_LOCAL[numerics]
     assert _rel(_dequant_h(h, h_scale, numerics)[valid], h_ref[valid]) < tol_h
     assert _rel(out[valid], y_ref[valid]) < tol_y
+
+
+@pytest.mark.parametrize("numerics", ["w4", "a8w4"])
+@pytest.mark.parametrize("case", list(COUNTS))
+def test_gemm1_preshuffled_weights(case, numerics):
+    """GEMM1 with the weights in the preshuffle_w4 layout (loaded without LDS) is bit-identical to the plain layout."""
+    shape, counts = COUNTS[case]
+    c = Case(shape, counts, numerics)
+    h0, s0 = gemm1(c.x, c.x_scale, c.w1k, c.w1k_scale, c.tile_expert, c.num_tiles, shape.swiglu_limit)
+    w1p = g1mod.preshuffle_w4(c.w1k)
+    h1, s1 = gemm1(c.x, c.x_scale, w1p, c.w1k_scale, c.tile_expert, c.num_tiles, shape.swiglu_limit)
+    torch.cuda.synchronize()
+    n = int(c.num_tiles.item()) * BM
+    assert torch.equal(h0[:n].view(torch.uint8), h1[:n].view(torch.uint8))
+    ns = s0.shape[0] * n // c.max_rows  # rows of h_scale written (a8w4 may be preshuffled: 32 rows per scale row)
+    assert torch.equal(s0[:ns], s1[:ns])
 
 
 def test_gemm1_all_empty():

@@ -27,16 +27,21 @@ SITE_DISPATCH = 2
 
 @triton.jit
 def copy_scales(xs_ptr, recv_scale, tok, row, m, rank, d, heap_bases, SCALE_MODE: tl.constexpr, S_ROW: tl.constexpr,
-                S_BLOCK: tl.constexpr):  # fmt: skip
+                S_BLOCK: tl.constexpr, LD_CM: tl.constexpr = "", ST_CM: tl.constexpr = ""):  # fmt: skip
     """Scales of rows ``tok`` -> ``recv_scale[row]`` on rank ``d``: none (0), one fp32 (1), ``S_ROW`` int32 words (2;
     ``S_BLOCK`` = next power of 2)."""
     if SCALE_MODE == 1:
-        iris.store(recv_scale + row, tl.load(xs_ptr + tok, mask=m), rank, d, heap_bases, mask=m)
+        v = tl.load(xs_ptr + tok, mask=m, cache_modifier=LD_CM)
+        iris.store(recv_scale + row, v, rank, d, heap_bases, mask=m, cache_modifier=ST_CM)
     elif SCALE_MODE == 2:
         sc = tl.arange(0, S_BLOCK)
         sm = m[:, None] & (sc < S_ROW)[None, :]
-        v = tl.load(xs_ptr + tok[:, None] * S_ROW + sc[None, :], mask=sm)
-        iris.store(recv_scale + row[:, None] * S_ROW + sc[None, :], v, rank, d, heap_bases, mask=sm)
+        v = tl.load(xs_ptr + tok[:, None] * S_ROW + sc[None, :], mask=sm, cache_modifier=LD_CM)
+        dst = recv_scale + row[:, None] * S_ROW + sc[None, :]
+        if (S_ROW % 4 == 0) and (S_BLOCK >= 4):  # 16-byte scale rows: dwordx4 remote stores
+            iris.store(dst, v, rank, d, heap_bases, mask=sm, hint=(1, 4), cache_modifier=ST_CM)
+        else:
+            iris.store(dst, v, rank, d, heap_bases, mask=sm, cache_modifier=ST_CM)
 
 
 def scale_mode(xs) -> tuple[int, int]:

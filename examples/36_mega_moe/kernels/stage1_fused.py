@@ -4,12 +4,17 @@
 Fused stage1 (plan §6.2, Variant A2): dispatch ‖ grouped GEMM1 in one persistent kernel.
 
 Roles by arrival ticket (``tl.atomic_add`` on a local counter), not ``program_id``: the first ``P`` tickets
-are producers, the rest consumers. Producers join the GEMM1 queue when their copies are done.
+are producers, the rest consumers. Producers join the GEMM1 queue when their copies are done. (``ROLE`` 1 / 2 pick
+producers by pid, spread over or packed onto XCDs; slower, see README "Stage1 tuning": the copies slow the GEMM
+programs of their own XCD, and the ticket order happens to cluster the producers on ~4 XCDs.)
 
 Producers (this rank as a source). The entries of destination ``d`` (``plan.dst_start[d] ..``, expert-sorted,
 so their ``dst_row`` increases) are cut into chunks of ``CHUNK`` entries. Unit ``u`` is chunk ``u // WORLD`` of
 destination ``(u + u // P + rank) % WORLD``; producer ``p`` takes units ``p, p + P, ...`` (static: a claim atomic
-in this loop deadlocks, see :func:`_uniform`). Chunk-major order sends every destination's first rows (its first
+in this loop deadlocks, see :func:`_uniform`). With ``HEAD > 0`` the first round (``u < P``) copies ``HEAD``
+entries per unit instead (the m-tiles all consumers claim first are published sooner) and the later units start
+after those ``P / WORLD * HEAD`` entries. Copies load with ``LD_CM`` / store with ``ST_CM`` (default ``.cg`` /
+``.cs``: non-temporal) and store 16-byte vectors. Chunk-major order sends every destination's first rows (its first
 m-tiles) first, and each producer rotates over destinations. Per chunk: copy rows, scale, ``recv_src``,
 ``recv_weight`` (same data as ``kernels/dispatch.py``), then one release fence (``flags.cta_release_fence_1w``),
 then one release
@@ -62,9 +67,14 @@ from .gemm1 import BM, GU_GROUP, QM_A8W4, QM_BF16, QM_FP8, QM_W4, _work_to_tile,
 
 SITE_TILE_READY = tl.constexpr(4)
 STAMP_WORDS = 8  # per program: ticket, is_producer, t_start, t_copy_done, t_end, chunks, work units, wait ticks
+STAMP_UNITS = 64  # then (start, end) of the first STAMP_UNITS GEMM units (start after the tile wait)
+_STAMP_WORDS, _STAMP_UNITS = tl.constexpr(STAMP_WORDS), tl.constexpr(STAMP_UNITS)
 # Timing-only experiments (wrong results; for attributing the fused kernel's time): bit 1 no copies, 2 no GEMM,
 # 4 no tile wait + acquire, 8 no producer release fence, 16 no consumer acquire fence. A1_STAGE1_TIMING_ONLY=<bits>.
 TIMING_ONLY = int(os.environ.get("A1_STAGE1_TIMING_ONLY", "0"))
+# Cache modifiers of the producer copies, "<load>,<store>" (tl.load / tl.store syntax; gfx950: load ".cg" and store
+# ".cs" set the non-temporal bit). A1_STAGE1_COPY_CM overrides Stage1Fused(copy_cm=...).
+COPY_CM_ENV = os.environ.get("A1_STAGE1_COPY_CM")
 COPY_ELEMS = 16384  # int32 per producer load/store block (64 KiB)
 CTR_WORDS = 16  # [0] ticket, [2] global work, [8 + x] work of XCD x
 
@@ -89,15 +99,35 @@ def _atomic_ticket(ptr):
 
 
 @triton.jit
-def _claim(ctr_ptr, pid, grid, CLAIM_XCD: tl.constexpr, NUM_XCDS: tl.constexpr):
-    if CLAIM_XCD:
-        x = pid % NUM_XCDS
-        per = grid // NUM_XCDS
-        j = _atomic_ticket(ctr_ptr + 8 + x)
-        w = (j // per) * grid + x * per + j % per
-    else:
+def _xcc_id():
+    return tl.inline_asm_elementwise(
+        "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID, 0, 16)", "=s", [], dtype=tl.int32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
+def _claim(ctr_ptr, pid, grid, w_split, phase, CLAIM: tl.constexpr, NUM_XCDS: tl.constexpr):
+    """Next work id (and claim phase) of program ``pid``.
+
+    ``CLAIM`` 0: one global counter. 1: one counter per XCD, ids ``it * grid + xcd * grid / NUM_XCDS + j`` (the ids
+    in flight on one XCD are contiguous, as in ``gemm1._xcd_remap``), no stealing. 2: per-XCD counters for the ids
+    below ``w_split`` (a multiple of ``grid``), then the global counter for the rest (the tail is shared, so a fast XCD
+    takes over the remaining work)."""
+    if CLAIM == 0:
         w = _atomic_ticket(ctr_ptr + 2)
-    return w
+    else:
+        x = _xcc_id() % NUM_XCDS  # the XCD this program runs on (hardware register, not pid % NUM_XCDS)
+        per = grid // NUM_XCDS
+        if phase == 0:
+            j = _atomic_ticket(ctr_ptr + 8 + x)
+            w = (j // per) * grid + x * per + j % per
+            if CLAIM == 2:
+                if w >= w_split:
+                    phase = 1
+                    w = w_split + _atomic_ticket(ctr_ptr + 2)
+        else:
+            w = w_split + _atomic_ticket(ctr_ptr + 2)
+    return w, phase
 
 
 @triton.jit
@@ -129,6 +159,8 @@ def _copy_chunk(
     DBG: tl.constexpr,
     FENCE_1W: tl.constexpr,
     NUM_THREADS: tl.constexpr,
+    LD_CM: tl.constexpr = "",
+    ST_CM: tl.constexpr = "",
 ):
     """Copy entries ``first .. first + CHUNK`` (< n) of destination ``d``, fence, publish per-tile row counts."""
     for r0 in range(0, CHUNK, R):
@@ -141,11 +173,15 @@ def _copy_chunk(
         for c0 in range(0, W_ROW, BLOCK_W):
             cols = c0 + tl.arange(0, BLOCK_W)
             mm = m[:, None] & (cols < W_ROW)[None, :]
-            v = tl.load(xw_ptr + tok[:, None] * W_ROW + cols[None, :], mask=mm)
-            iris.store(recv_x + row[:, None] * W_ROW + cols[None, :], v, rank, d, heap_bases, mask=mm)
+            v = tl.load(xw_ptr + tok[:, None] * W_ROW + cols[None, :], mask=mm, cache_modifier=LD_CM)
+            dst = recv_x + row[:, None] * W_ROW + cols[None, :]
+            if (W_ROW % 4 == 0) and (BLOCK_W >= 16):  # 16-byte rows: dwordx4 remote stores (else one dword each)
+                iris.store(dst, v, rank, d, heap_bases, mask=mm, hint=(1, 16), cache_modifier=ST_CM)
+            else:
+                iris.store(dst, v, rank, d, heap_bases, mask=mm, cache_modifier=ST_CM)
         iris.store(recv_src + row, rank * 16777216 + pos, rank, d, heap_bases, mask=m)
         iris.store(recv_weight + row, tl.load(w_ptr + pos, mask=m), rank, d, heap_bases, mask=m)
-        copy_scales(xs_ptr, recv_scale, tok, row, m, rank, d, heap_bases, SCALE_MODE, S_ROW, S_BLOCK)
+        copy_scales(xs_ptr, recv_scale, tok, row, m, rank, d, heap_bases, SCALE_MODE, S_ROW, S_BLOCK, LD_CM, ST_CM)
     # rows of this chunk per destination m-tile; one atomic per distinct tile (its first entry in the chunk)
     ci = tl.arange(0, CHUNK)
     cm = first + ci < n
@@ -216,12 +252,20 @@ def _stage1_kernel(
     NUM_XCDS: tl.constexpr,
     FUSED_DOT: tl.constexpr,
     SWZ: tl.constexpr,
-    CLAIM_XCD: tl.constexpr,
+    PRESHUF: tl.constexpr,
+    FAST_EPI: tl.constexpr,
+    CLAIM: tl.constexpr,
+    TAIL_ROUNDS: tl.constexpr,
     TIMEOUT: tl.constexpr,
     STAMPS: tl.constexpr,
     ZERO_BLOCK: tl.constexpr,
     FENCE_1W: tl.constexpr,
     NUM_THREADS: tl.constexpr,
+    LD_CM: tl.constexpr,
+    ST_CM: tl.constexpr,
+    HEAD: tl.constexpr = 0,
+    R_HEAD: tl.constexpr = 1,
+    ROLE: tl.constexpr = 0,
     DBG: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
@@ -229,6 +273,13 @@ def _stage1_kernel(
     if STAMPS:
         t_start = read_realtime()
     ticket = _atomic_ticket(ctr_ptr)
+    # Producer roles. 0: arrival ticket. 1: pid (P / NUM_XCDS producers per XCD; workgroups are dispatched round-robin
+    # over the XCDs). 2: packed, pid -> (pid % NUM_XCDS) * (grid / NUM_XCDS) + pid // NUM_XCDS, so the producers fill
+    # whole XCDs (P = 64 at grid 256: XCDs 0 and 1) and the copies' interference stays on those XCDs.
+    if ROLE == 1:
+        ticket = pid
+    elif ROLE == 2:
+        ticket = (pid % NUM_XCDS) * (grid // NUM_XCDS) + pid // NUM_XCDS
     ep = tl.load(epoch_ptr)
     par = ep & 1
     ready = tile_ready + par * MAX_TILES
@@ -243,7 +294,13 @@ def _stage1_kernel(
         max_n = 0
         for dd in tl.static_range(WORLD):
             max_n = tl.maximum(max_n, tl.load(dst_start_ptr + dd + 1) - tl.load(dst_start_ptr + dd))
-        total_units = tl.cdiv(max_n, CHUNK) * WORLD
+        # HEAD > 0: the first round (u < P) copies HEAD entries per unit, so the m-tiles every consumer claims first are
+        # published early; later units copy CHUNK entries, starting after the P / WORLD head chunks (H0 entries)
+        H0 = (P // WORLD) * HEAD
+        if HEAD > 0:
+            total_units = P + tl.cdiv(tl.maximum(max_n - H0, 0), CHUNK) * WORLD
+        else:
+            total_units = tl.cdiv(max_n, CHUNK) * WORLD
         if DBG & 1:
             total_units = 0
         # static round-robin (no claim atomic in this loop, see _uniform); P % WORLD == 0, so for a fixed chunk
@@ -254,37 +311,109 @@ def _stage1_kernel(
             c = u // WORLD
             start = tl.load(dst_start_ptr + d)
             n = tl.load(dst_start_ptr + d + 1) - start
-            if c * CHUNK < n:
-                _copy_chunk(
-                    xw_ptr,
-                    xs_ptr,
-                    w_ptr,
-                    perm_ptr + start,
-                    dst_row_ptr + start,
-                    recv_xw,
-                    recv_scale,
-                    recv_src,
-                    recv_weight,
-                    ready,
-                    heap_bases,
-                    rank,
-                    d,
-                    c * CHUNK,
-                    n,
-                    W_ROW,
-                    K,
-                    CHUNK,
-                    R,
-                    BLOCK_W,
-                    SCALE_MODE,
-                    S_ROW,
-                    S_BLOCK,
-                    BLOCK_M,
-                    DBG,
-                    FENCE_1W,
-                    NUM_THREADS,
-                )
-                n_chunks += 1
+            if HEAD > 0:
+                if u < P:
+                    if c * HEAD < n:
+                        _copy_chunk(
+                            xw_ptr,
+                            xs_ptr,
+                            w_ptr,
+                            perm_ptr + start,
+                            dst_row_ptr + start,
+                            recv_xw,
+                            recv_scale,
+                            recv_src,
+                            recv_weight,
+                            ready,
+                            heap_bases,
+                            rank,
+                            d,
+                            c * HEAD,
+                            n,
+                            W_ROW,
+                            K,
+                            HEAD,
+                            R_HEAD,
+                            BLOCK_W,
+                            SCALE_MODE,
+                            S_ROW,
+                            S_BLOCK,
+                            BLOCK_M,
+                            DBG,
+                            FENCE_1W,
+                            NUM_THREADS,
+                            LD_CM,
+                            ST_CM,
+                        )
+                        n_chunks += 1
+                else:
+                    if H0 + (c - P // WORLD) * CHUNK < n:
+                        _copy_chunk(
+                            xw_ptr,
+                            xs_ptr,
+                            w_ptr,
+                            perm_ptr + start,
+                            dst_row_ptr + start,
+                            recv_xw,
+                            recv_scale,
+                            recv_src,
+                            recv_weight,
+                            ready,
+                            heap_bases,
+                            rank,
+                            d,
+                            H0 + (c - P // WORLD) * CHUNK,
+                            n,
+                            W_ROW,
+                            K,
+                            CHUNK,
+                            R,
+                            BLOCK_W,
+                            SCALE_MODE,
+                            S_ROW,
+                            S_BLOCK,
+                            BLOCK_M,
+                            DBG,
+                            FENCE_1W,
+                            NUM_THREADS,
+                            LD_CM,
+                            ST_CM,
+                        )
+                        n_chunks += 1
+            else:
+                if c * CHUNK < n:
+                    _copy_chunk(
+                        xw_ptr,
+                        xs_ptr,
+                        w_ptr,
+                        perm_ptr + start,
+                        dst_row_ptr + start,
+                        recv_xw,
+                        recv_scale,
+                        recv_src,
+                        recv_weight,
+                        ready,
+                        heap_bases,
+                        rank,
+                        d,
+                        c * CHUNK,
+                        n,
+                        W_ROW,
+                        K,
+                        CHUNK,
+                        R,
+                        BLOCK_W,
+                        SCALE_MODE,
+                        S_ROW,
+                        S_BLOCK,
+                        BLOCK_M,
+                        DBG,
+                        FENCE_1W,
+                        NUM_THREADS,
+                        LD_CM,
+                        ST_CM,
+                    )
+                    n_chunks += 1
     if STAMPS:
         t_copy = read_realtime()
 
@@ -297,7 +426,10 @@ def _stage1_kernel(
     last_m = -1
     n_work = 0
     wait_ticks = tl.zeros((), tl.int64)
-    w = _claim(ctr_ptr, pid, grid, CLAIM_XCD, NUM_XCDS)
+    # CLAIM 2: per-XCD order for all but the last TAIL_ROUNDS rounds of work ids
+    w_split = tl.maximum(total // grid - TAIL_ROUNDS, 0) * grid if CLAIM == 2 else total
+    phase = pid * 0
+    w, phase = _claim(ctr_ptr, pid, grid, w_split, phase, CLAIM, NUM_XCDS)
     while w < total:
         pid_m, pid_n = _work_to_tile(w, num_tiles, n_tiles_n, GROUP_M)
         if (pid_m != last_m) & ((DBG & 4) == 0):
@@ -312,6 +444,11 @@ def _stage1_kernel(
             if STAMPS:
                 wait_ticks += read_realtime() - tw
             last_m = pid_m
+        if STAMPS:
+            if n_work < _STAMP_UNITS:
+                tl.store(
+                    stamp_ptr + pid * (_STAMP_WORDS + 2 * _STAMP_UNITS) + _STAMP_WORDS + 2 * n_work, read_realtime()
+                )
         expert = tl.load(tile_expert_ptr + pid_m)
         gemm1_tile(
             x_ptr,
@@ -333,13 +470,20 @@ def _stage1_kernel(
             BLOCK_K,
             FUSED_DOT,
             SWZ,
+            PRESHUF,
+            FAST_EPI,
         )
+        if STAMPS:
+            if n_work < _STAMP_UNITS:
+                tl.store(
+                    stamp_ptr + pid * (_STAMP_WORDS + 2 * _STAMP_UNITS) + _STAMP_WORDS + 2 * n_work + 1, read_realtime()
+                )
         n_work += 1
-        w = _claim(ctr_ptr, pid, grid, CLAIM_XCD, NUM_XCDS)
+        w, phase = _claim(ctr_ptr, pid, grid, w_split, phase, CLAIM, NUM_XCDS)
     if STAMPS:
-        sp = stamp_ptr + pid * 8
+        sp = stamp_ptr + pid * (_STAMP_WORDS + 2 * _STAMP_UNITS)
         tl.store(sp, ticket.to(tl.int64))
-        tl.store(sp + 1, (ticket < P).to(tl.int64))
+        tl.store(sp + 1, (ticket < P).to(tl.int64) + 2 * (_xcc_id() % NUM_XCDS).to(tl.int64))
         tl.store(sp + 2, t_start)
         tl.store(sp + 3, t_copy)
         tl.store(sp + 4, read_realtime())
@@ -390,8 +534,12 @@ class Stage1Fused:
         rows: int = 0,
         block_w: int = 0,
         programs: int = 0,
-        claim_xcd: bool = False,
+        claim: int = 0,
+        tail_rounds: int = 2,
         fence_1w: bool = True,
+        copy_cm: str = ".cg,.cs",
+        head: int = 32,
+        role: int = 0,
         stamps: bool = False,
         gemm_overrides: dict | None = None,
     ):
@@ -399,8 +547,12 @@ class Stage1Fused:
         self.P, self.chunk, self.rows, self.block_w = producers, chunk, rows, block_w
         assert chunk & (chunk - 1) == 0
         assert producers % ctx.get_num_ranks() == 0, "producers must be a multiple of the world size"
-        self.claim_xcd = claim_xcd
+        self.claim, self.tail_rounds = claim, tail_rounds
+        self.role = role
+        self.head = min(head, chunk)  # entries per unit in the producers' first round (0: CHUNK)
+        assert self.head & (self.head - 1) == 0
         self.fence_1w = fence_1w
+        self.ld_cm, self.st_cm = (COPY_CM_ENV if COPY_CM_ENV is not None else copy_cm).split(",")
         dev = ctx.get_device()
         self.tile_ready = ctx.zeros((2, max_tiles), dtype=torch.int32)  # symmetric, written by peers
         self.ctr = torch.zeros(CTR_WORDS, dtype=torch.int32, device=dev)
@@ -409,16 +561,18 @@ class Stage1Fused:
         # the weight-scale layout must stay the adapter's)
         self.cfg = replace(gemm.cfg1, **(gemm_overrides or {}))
         assert self.cfg.SWIZZLE_SCALE == gemm.cfg1.SWIZZLE_SCALE and self.cfg.BLOCK_N == gemm.cfg1.BLOCK_N
+        assert self.cfg.PRESHUF == gemm.cfg1.PRESHUF
         cfg = self.cfg
         self.programs = programs or num_cus(dev) * cfg.programs_per_cu
         self.programs = max(self.xcds, self.programs // self.xcds * self.xcds)
-        self.stamps = torch.zeros((self.programs, STAMP_WORDS), dtype=torch.int64, device=dev) if stamps else None
+        n_stamp = STAMP_WORDS + 2 * STAMP_UNITS
+        self.stamps = torch.zeros((self.programs, n_stamp), dtype=torch.int64, device=dev) if stamps else None
         self.resources = None
 
     def _args(self, plan, xw, xs, weights, recv, h_out, amax):
         g, s = self.gemm, self.sync
         H = recv.x_rows.shape[1]
-        inter = g.w1.shape[1] // 2
+        inter = g.shape.inter
         cfg = self.cfg
         qm = g.qm
         W_ROW = xw.shape[1]
@@ -480,12 +634,20 @@ class Stage1Fused:
             NUM_XCDS=self.xcds,
             FUSED_DOT=cfg.FUSED_DOT,
             SWZ=qm >= QM_W4 and cfg.SWIZZLE_SCALE,
-            CLAIM_XCD=self.claim_xcd,
+            PRESHUF=qm >= QM_W4 and cfg.PRESHUF,
+            FAST_EPI=cfg.FAST_EPI,
+            CLAIM=self.claim,
+            TAIL_ROUNDS=self.tail_rounds,
             TIMEOUT=s.timeout,
             STAMPS=self.stamps is not None,
             ZERO_BLOCK=1024,
             FENCE_1W=self.fence_1w,
             NUM_THREADS=64 * cfg.num_warps,
+            LD_CM=self.ld_cm,
+            ST_CM=self.st_cm,
+            HEAD=self.head,
+            ROLE=self.role,
+            R_HEAD=min(rows, self.head) if self.head else 1,
             DBG=TIMING_ONLY,
             num_warps=cfg.num_warps,
             num_stages=cfg.num_stages,
@@ -527,8 +689,9 @@ class Stage1Fused:
         def us(v):
             return float(v) / 100.0  # 100 MHz ticks
 
-        prod = s[s[:, 1] == 1]
-        cons = s[s[:, 1] == 0]
+        role, xcd = s[:, 1] & 1, s[:, 1] >> 1
+        prod = s[role == 1]
+        cons = s[role == 0]
         out = {
             "kernel_us": us(int(s[:, 4].max()) - t0),
             "start_spread_us": us(int(s[:, 2].max()) - t0),
@@ -541,5 +704,33 @@ class Stage1Fused:
             "wait_us_mean_consumer": us(float(cons[:, 7].float().mean())) if cons.shape[0] else 0.0,
             "wait_us_max": us(int(s[:, 7].max())),
             "end_us_min": us(int(s[:, 4].min()) - t0),
+            # per XCD: programs, producers, units, last end (us)
+            "xcd": [
+                [
+                    int((xcd == x).sum()),
+                    int(((xcd == x) & (role == 1)).sum()),
+                    int(s[xcd == x, 6].sum()),
+                    round(us(int(s[xcd == x, 4].max()) - t0)) if (xcd == x).any() else 0,
+                ]
+                for x in range(int(xcd.max()) + 1)
+            ],
         }
+        # GEMM unit durations (start after the tile wait), split at the last producer's copy end
+        n = s[:, 6].clamp(max=STAMP_UNITS)
+        valid = torch.arange(STAMP_UNITS)[None, :] < n[:, None]
+        st, en = s[:, STAMP_WORDS::2][valid], s[:, STAMP_WORDS + 1 :: 2][valid]
+        if st.numel():
+            dur = (en - st).double() / 100.0
+            t_copy = int(prod[:, 3].max()) if prod.shape[0] else t0
+            during = st < t_copy
+            out["unit_us_mean"] = round(float(dur.mean()), 2)
+            out["unit_us_during_copy"] = round(float(dur[during].mean()), 2) if during.any() else 0.0
+            out["unit_us_after_copy"] = round(float(dur[~during].mean()), 2) if (~during).any() else 0.0
+            out["units_during_copy"] = int(during.sum())
+            out["unit_cu_ms"] = round(float(dur.sum()) / 1e3, 2)  # sum of unit durations over all programs
+            # claim + tile wait + acquire between consecutive units of a program (excludes its first unit)
+            st2, en2 = s[:, STAMP_WORDS::2], s[:, STAMP_WORDS + 1 :: 2]
+            nxt = valid[:, 1:] & valid[:, :-1]
+            gap = (st2[:, 1:] - en2[:, :-1])[nxt].double() / 100.0
+            out["gap_us_mean"] = round(float(gap.mean()), 2) if gap.numel() else 0.0
         return out

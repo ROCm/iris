@@ -28,6 +28,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -94,6 +95,9 @@ class TritonGemm:
         self.qm = {"bf16": g1.QM_BF16, "fp8": g1.QM_FP8, "w4": g1.QM_W4, "a8w4": g1.QM_A8W4}[numerics]
         H, inter = shape.hidden, shape.inter
         self.cfg1 = g1.fit_config(g1.default_config(self.qm), H, inter)
+        if os.environ.get("A1_G1_CFG"):  # experiments: GEMM1 config overrides, e.g. "PRESHUF=0,GROUP_M=4"
+            kv = (f.split("=") for f in os.environ["A1_G1_CFG"].split(","))
+            self.cfg1 = g1.fit_config(replace(self.cfg1, **{k: int(v) for k, v in kv}), H, inter)
         self.cfg2 = g2.fit_config(g2.default_config(self.qm), H, inter)
         if self.qm == g1.QM_BF16:
             self.w1, self.w1_scale = ref.interleave_gate_up(weights.w1), None
@@ -105,6 +109,8 @@ class TritonGemm:
         else:  # MXFP4: packed e2m1 + E8M0 (interleaved like the rows; preshuffled if the config asks for it)
             assert weights.mx
             self.w1 = ref.interleave_gate_up(weights.w1_q)
+            if self.cfg1.PRESHUF:
+                self.w1 = g1.preshuffle_w4(self.w1)
             w1s = ref.interleave_gate_up(weights.w1_scale)
             self.w1_scale = g1.swizzle_mx_scale(w1s) if self.cfg1.SWIZZLE_SCALE else w1s
             self.w2 = weights.w2_q.contiguous()
@@ -371,6 +377,8 @@ def check_stages(layer, inputs):
         g = ids.reshape(-1).long()[j]
         bad += int((g // L != rank).sum()) + int((g % L != tile_e[s_of == s]).sum())
         bad += int((layer.recv.weight[sel] != w.reshape(-1)[j]).sum())
+        if not sel.numel():  # nothing from s (A1_STAGE1_TIMING_ONLY runs without copies)
+            continue
         if layer.fp8 is not None:  # rows and scale bytes bit-identical to the source quant
             q, sc = ref.quant_act(x, layer.numerics, layer.fp8)
             bad += int((layer.recv.x_rows[sel].view(torch.uint8) != q[t].view(torch.uint8)).any(1).sum())
@@ -507,7 +515,17 @@ def parse_args():
     p.add_argument("--stage1", choices=("separate", "fused"), default="separate", help="A1 stages or fused A2 stage1")
     p.add_argument("--producers", default="64", help="fused stage1: producer programs P (comma list sweeps)")
     p.add_argument("--chunk", type=int, default=64, help="fused stage1: entries per fence + tile-flag publish")
-    p.add_argument("--claim", choices=("xcd", "global"), default="global", help="fused stage1: GEMM work counter")
+    p.add_argument(
+        "--claim",
+        choices=("xcd", "global", "xcd-tail"),
+        default="global",
+        help="fused stage1: GEMM work counter (per-XCD, global, per-XCD with a shared global tail)",
+    )
+    p.add_argument(
+        "--s1-role", choices=("ticket", "pid", "packed"), default="ticket", help="fused stage1: producer roles"
+    )
+    p.add_argument("--s1-head", type=int, default=32, help="fused stage1: entries per producer unit in round one")
+    p.add_argument("--tail-rounds", type=int, default=2, help="fused stage1, --claim xcd-tail: rounds in the tail")
     p.add_argument("--s1-rows", type=int, default=0, help="fused stage1: rows per copy block (0: auto)")
     p.add_argument("--s1-block-w", type=int, default=0, help="fused stage1: int32 columns per copy block (0: auto)")
     p.add_argument("--fence", choices=("1w", "all"), default="1w", help="fused stage1: fences in one or all waves")
@@ -553,7 +571,10 @@ def main():
         s1_opts = {
             "producers": n_prod,
             "chunk": args.chunk,
-            "claim_xcd": args.claim == "xcd",
+            "claim": {"global": 0, "xcd": 1, "xcd-tail": 2}[args.claim],
+            "tail_rounds": args.tail_rounds,
+            "head": args.s1_head,
+            "role": {"ticket": 0, "pid": 1, "packed": 2}[args.s1_role],
             "programs": args.s1_programs,
             "rows": args.s1_rows,
             "fence_1w": args.fence == "1w",

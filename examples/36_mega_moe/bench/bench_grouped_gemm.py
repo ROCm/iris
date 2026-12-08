@@ -16,6 +16,7 @@ For the MXFP4-weight numerics (w4, a8w4) the reference is aiter's Triton a8w4 Mo
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -75,6 +76,8 @@ _G1_MX = [  # earlier rounds: BLOCK_K 128 (3-4 stages) 3.4-3.9 ms, BLOCK_N 256 2
 ]
 G1_SWEEP["w4"] = _G1_MX
 G1_SWEEP["a8w4"] = [
+    g1mod.DEFAULT_A8W4,  # + PRESHUF (B without LDS) and FAST_EPI 3
+    replace(g1mod.DEFAULT_A8W4, FAST_EPI=0),
     Gemm1Config(BLOCK_N=128, BLOCK_K=256, num_stages=2, programs_per_cu=1, num_warps=4, SWIZZLE_SCALE=True),
     Gemm1Config(
         BLOCK_N=128,
@@ -244,8 +247,10 @@ def main():
                             else:
                                 hs = torch.empty((max_rows,), dtype=torch.float32, device=dev)
 
-                            def fn(cfg=cfg, ws=ws, h=h, hs=hs):
-                                gemm1(x, xs, w1, wscale(w1s, cfg), tile_expert, num_tiles, 10.0, h=h, h_scale=hs,
+                            w1c = g1mod.preshuffle_w4(w1) if cfg is not None and cfg.PRESHUF else w1
+
+                            def fn(cfg=cfg, ws=ws, h=h, hs=hs, w1c=w1c):
+                                gemm1(x, xs, w1c, wscale(w1s, cfg), tile_expert, num_tiles, 10.0, h=h, h_scale=hs,
                                       workspace=ws, config=cfg)  # fmt: skip
 
                             fn()

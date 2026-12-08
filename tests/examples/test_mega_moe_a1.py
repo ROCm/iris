@@ -60,8 +60,8 @@ def _stage1_variants():
 FUSED_OPTS = {"producers": 8, "chunk": 16}
 
 
-def _layer(ctx, tokens, numerics, gemm, stage1, shape=SMALL, **kw):
-    opts = FUSED_OPTS if stage1 == "fused" else None
+def _layer(ctx, tokens, numerics, gemm, stage1, shape=SMALL, fused_opts=None, **kw):
+    opts = {**FUSED_OPTS, **(fused_opts or {})} if stage1 == "fused" else None
     return a1.A1Layer(
         ctx, shape, max(tokens), numerics, gemm=gemm, capturable=True, stage1=stage1, stage1_opts=opts, **kw
     )
@@ -193,11 +193,28 @@ def test_graph_replay_changing_routing(ctx, gemm, stage1):
 @pytest.mark.parametrize("numerics", ["bf16", "fp8", "w4", "a8w4"])
 def test_fused_graph_replay_routes(ctx, numerics):
     """Fused stage1 under graph replay, every routing mode in rotation (the TILE_READY parity alternates)."""
+    _fused_replay_routes(ctx, numerics, None)
+
+
+# producer first-round head < chunk, per-XCD claims with a shared tail, pid / XCD-packed producer roles, plain copies
+FUSED_VARIANTS = [
+    {"head": 4, "claim": 2, "tail_rounds": 1},
+    {"head": 0, "claim": 1, "role": 1},
+    {"role": 2, "copy_cm": ","},
+]
+
+
+@pytest.mark.parametrize("variant", range(len(FUSED_VARIANTS)))
+def test_fused_stage1_variants(ctx, variant):
+    _fused_replay_routes(ctx, "a8w4", FUSED_VARIANTS[variant])
+
+
+def _fused_replay_routes(ctx, numerics, fused_opts):
     if "triton" not in _gemm_backends():
         pytest.skip("fused stage1 needs the triton GEMMs")
     rank, world, device = ctx.get_rank(), ctx.get_num_ranks(), ctx.get_device()
     tokens = tokens_per_rank(world, list(TOKENS[:world]))
-    layer = _layer(ctx, tokens, numerics, "triton", "fused")
+    layer = _layer(ctx, tokens, numerics, "triton", "fused", fused_opts=fused_opts)
     sets = [a1.all_inputs(SMALL, world, tokens, r, 1234, device)[rank] for r in ROUTES]
     refs = [ref.reference_local(*st, SMALL, numerics, cache={}).out for st in sets]
     xs, ws, ids_s = (t.clone() for t in sets[0])

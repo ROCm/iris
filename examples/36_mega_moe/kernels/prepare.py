@@ -43,8 +43,10 @@ SITE_COUNT = tl.constexpr(1)
 def round_e4m3_rne(q):
     """Round fp32 ``q`` (already clamped to the e4m3 range) to the nearest e4m3 value, ties to even.
 
-    Triton's fp32 -> fp8 cast rounds through fp16 first, and that double rounding breaks ties differently
-    from torch (183.99998 -> 184 -> 192 instead of 176). After this the cast is exact.
+    Written because a Triton fp32 -> fp8 cast was seen to round through fp16 (183.99998 -> 192 instead of 176).
+    Re-checked 2026-12-08 on gfx950 with this Triton: a plain ``x.to(tl.float8e4nv)`` matches torch bit for bit
+    on 33.5M values incl. every e4m3 midpoint +-3 ulp (183.99998 -> 176), so this is now belt and braces; the
+    a8w4 GEMM1 epilogue relies on the plain cast. After this the cast is exact either way.
     Normal range: round the fp32 mantissa to 3 bits in integer arithmetic. Subnormals (|q| < 2^-6, step
     2^-9): add and subtract 1.5 * 2^14, which rounds to a multiple of 2^-9 with the FPU's RNE.
     """

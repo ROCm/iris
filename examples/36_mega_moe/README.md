@@ -27,8 +27,10 @@ torchrun --nproc_per_node=8 a1.py --shape dsv4 --tokens 8192 --route all --numer
 python tests/run_tests_distributed.py tests/examples/test_mega_moe_a1.py --num_ranks 2
 ```
 
-`--stage1 fused` runs A2 (needs `--gemm triton`; `--producers P`, `--chunk`, `--claim`; `A1_STAGE1_STAMPS=1` adds
-per-program s_memrealtime stamps to the JSON). `--gemm torch` swaps in a torch stand-in for the GEMMs; `A1_DEBUG_SYNC=1` syncs and prints between stages.
+`--stage1 fused` runs A2 (needs `--gemm triton`; `--producers P`, `--chunk`, `--s1-head`, `--claim`, `--s1-role`;
+`A1_STAGE1_STAMPS=1` adds per-program s_memrealtime stamps, per-unit times and per-XCD counts to the JSON;
+`A1_STAGE1_COPY_CM=<load>,<store>` sets the copies' cache modifiers; `A1_G1_CFG="PRESHUF=0,FAST_EPI=0"` overrides
+GEMM1 config fields; `A1_STAGE1_TIMING_ONLY=<bits>` disables parts for attribution). `--gemm torch` swaps in a torch stand-in for the GEMMs; `A1_DEBUG_SYNC=1` syncs and prints between stages.
 
 ## Results so far (MI355X, A1, fp8 GEMMs, 8192 tokens per rank, EP8, uniform routing)
 
@@ -110,8 +112,52 @@ histograms; stable counting sort + plan, bit-identical to the torch version `pre
 0.05-0.06 ms instead of 0.31-0.33 (quant separate, ~0.04), a8w4 uniform full-layer replay 4.91 ms instead of 5.28
 (same HEAD, all five routes pass, 1000 replays clean).
 
-Open: a8w4 GEMM1 inside the fused stage1 is ~0.6 ms slower than w4 (standalone they are within 0.05 ms; an 8-warp /
-32x32 stage1 config gives the same 3.54-3.58 ms); GEMM2 + scatter does not get faster with w4 (scatter bound).
+### Stage1 tuning (a8w4, MI355X, EP8, 8192 tokens per rank, `--payload fp8`)
+
+Slowest-rank stage1 / full-layer graph replay, ms, same node (mi355x-thor-2):
+
+| route | before | after |
+|---|---|---|
+| uniform | 3.37 / 4.92 | 2.96 / 4.55-4.62 |
+| hot-rank0 | 7.83 / 11.82 | 7.15 / 11.19 |
+| rank-balanced-hot | 3.41 / 4.97 | 2.98-3.01 / 4.62-4.65 |
+| rank-balanced-last | 3.09 / 4.63 | 2.72-2.77 / 4.25-4.29 |
+| rank-mixed-skew | 3.32 / 4.96 | 2.95 / 4.57-4.62 |
+
+w4 / fp8 unchanged (uniform stage1 2.87 / 3.21, replay 4.92 / 5.05). What changed:
+
+* GEMM1 a8w4 (`gemm1.DEFAULT_A8W4`): `PRESHUF` (w1 in `preshuffle_w4` layout: one 16-byte load per lane is a
+  16x16x128 B operand, so Triton's LDS bypass loads B straight into registers; LDS 134 -> 70 KiB, the A ds_reads get
+  batched instead of one 2-read / 4-MFMA bubble per A operand) and `FAST_EPI = 3` (SwiGLU with native exp / rcp
+  instead of an IEEE division; no software e4m3 rounding: gfx950's fp32 -> e4m3fn cast is
+  `v_cvt_scalef32_pk_fp8_f32`, RNE, bit-identical on 150 M values). Standalone (49,152 rows): 2.29 -> 2.06 ms; the
+  per-tile fixed cost (prologue + epilogue, from K = 1024 vs 2048 runs) 0.29 -> 0.16 ms.
+* Copies: 16-byte remote stores (`iris.store(..., hint=(1, 16))`; they were one dword each), non-temporal loads /
+  stores (`copy_cm=".cg,.cs"`), first producer round with 32-entry units (`head=32`): mean consumer start wait
+  200 -> 115 us.
+
+Where the time goes (uniform, slowest rank, `A1_STAGE1_STAMPS=1`, kernel 2.86 ms x 256 CUs = 732 CU-ms): GEMM
+units 605-615 CU-ms (9,900 units of 128 x 256 x 7168: 58 us each with no copies running, 64-68 us while the copies run,
+vs 53.6 us standalone), copies ~64 programs x ~1.1 ms = 70 CU-ms (done at 1.1-1.8 ms), start wait 192 x 0.115 =
+22 CU-ms, claim + tile wait + acquire 1.4 us per unit (14 CU-ms), end spread ~55 us.
+
+Measured and not kept: BLOCK_N 256 / 8 warps (B in registers needs 64+ VGPRs per stage: 150-240 spilled VGPRs,
+3-5x slower); 8 warps at BLOCK_N 128 (2.56 ms); 32x32x64 MFMA (+4%); 3 stages (+6%); GROUP_M 4/16/24 (+-1%);
+`waves_per_eu`; per-XCD work counters (units 5-8% faster but the XCDs finish up to 1.5 ms apart, also with a shared
+global tail of 2-8 rounds, `--claim xcd-tail`); producers by pid spread over all XCDs (`--s1-role pid`: units next to
+the copies 93 us instead of 64-68: the interference is per XCD) or packed onto whole XCDs (`--s1-role packed`: units
+unaffected, but 64 producers on 2 XCDs copy in 2.1-2.4 ms; 96 on 3 XCDs: 1.4-1.7 ms, stage1 3.07); P 32 / 48 / 96
+(48 within noise of 64); 16 rows per copy block.
+
+MFMA ceiling: `v_mfma_scale_f32_16x16x128_f8f6f4` with an fp8 operand runs at the fp8 rate (8 passes = 32 cycles,
+65,536 FLOP): 2,048 FLOP/clk/SIMD, 5.03 PFLOP/s at 2.4 GHz; a register-only loop of these MFMAs sustains
+3.9-4.1 PFLOP/s on MI355X (clock under load). GEMM1 alone at 2.06 ms is 2.10 PFLOP/s: 42% of 5.03 / 52% of the
+sustained rate; its K loop alone (per 256 of K, all tiles) runs at ~55% of the sustained rate.
+
+Open: the gap to FlyDSL's 2.25-2.30 ms stage1 is mostly the GEMM tile (58-68 us per 128 x 256 unit in the kernel vs
+~53 us for half of FlyDSL's 128 x 512 unit; Triton holds the 128 fp32 accumulators per lane in arch VGPRs at 1 wave
+per SIMD, so the A operands from LDS are single-buffered) and the copies (~2x FlyDSL's 32 producers' CU time, and
+they slow the GEMM programs on their XCDs by 10-15%). GEMM2 + scatter does not get faster with w4 (scatter bound).
 
 ## Compiler issues found (worked around here)
 
