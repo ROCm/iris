@@ -27,11 +27,17 @@ python tests/run_tests_distributed.py tests/examples/test_mega_moe_a1.py --num_r
 
 `--gemm torch` swaps in a torch stand-in for the GEMMs; `A1_DEBUG_SYNC=1` syncs and prints between stages.
 
-## Results so far (MI355X, A1, fp8, 8192 tokens per rank, EP8, uniform routing)
+## Results so far (MI355X, A1, fp8 GEMMs, 8192 tokens per rank, EP8, uniform routing)
 
-Graph replay of the full layer: 6.71 ms (FlyDSL MegaMoEV2: ~4.5 ms four-launch, ~4.2 ms single kernel).
-Stages (slowest rank): prepare 0.25, dispatch 0.90, GEMM1 2.65, GEMM2 + scatter 2.78, combine 0.53 ms.
-All five routing modes pass at EP2/4/8 with 0 row errors; 1000 graph replays without a stale flag.
+| combine payload | full-layer graph replay | dispatch | GEMM1 | GEMM2 + scatter | combine |
+|---|---|---|---|---|---|
+| bf16 (default) | 6.11 ms | 0.95 | 2.67 | 2.02 | 0.36 |
+| fp8, 1 scale / 128 cols (`--payload fp8`) | 5.91 ms | 0.95 | 2.69 | 1.87 | 0.37 |
+
+FlyDSL MegaMoEV2 on the same node type: ~4.5 ms (four launches), ~4.2 ms (single kernel). Stage times are the
+slowest rank's. Rows inside an expert segment are interleaved by source (`CONTRACT.md`); source-major rows made
+GEMM2 + scatter 2.8-6.6 ms. All five routing modes pass at EP2/4/8 with 0 row errors; 1000 graph replays
+without a stale flag.
 
 ## Compiler issues found (worked around here)
 

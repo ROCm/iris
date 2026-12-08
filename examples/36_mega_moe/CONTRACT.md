@@ -35,9 +35,11 @@ link; at EP8, 8192 tokens/rank, fp8 that made GEMM2 + scatter 2.8-6.6 ms instead
 - `w2`: `[E_loc, H, I]`, fp8 with `w2_scale [E_loc, H]` or bf16.
 - Row with `recv_src = s*2**24 + j` is stored with `iris.store` into `combine_buf[j, :]` on rank `s`.
 - `combine_buf`: symmetric, `[MAX_T * K, H]` bf16 (slot `token*K + k`).
+- fp8 payload (`--payload fp8`): `combine_buf` is fp8 e4m3fn and `combine_scale` `[MAX_T * K, H // 128]` fp32 (one
+  scale per 128 columns, `scale = amax / 448`), both symmetric; 7,392 B per row at H = 7168 instead of 14,336.
 
 ## Combine (rank r)
-`out[t] = sum_k combine_buf[t*K + k]` in fp32 over `k` with `ids[t, k] != -1`, stored bf16 `[T_r, H]`.
+`out[t] = sum_k combine_buf[t*K + k]` (dequantized for an fp8 payload) in fp32 over `k` with `ids[t, k] != -1`, stored bf16 `[T_r, H]`.
 
 ## Sync in A1
 Kernel boundaries order local work only. Cross-rank points: counts → plan; plan ready → dispatch writes;

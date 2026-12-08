@@ -28,7 +28,10 @@ import triton
 import triton.language as tl
 
 from .gemm1 import BM, _work_to_tile, _xcd_remap, num_xcds, persistent_grid
+from .prepare import round_e4m3_rne
 from .src_code import rank_of, slot_of
+
+PGROUP = 128  # fp8 combine payload: one fp32 scale per PGROUP columns
 
 SRC_SHIFT = 24
 SRC_MASK = (1 << SRC_SHIFT) - 1
@@ -65,12 +68,17 @@ def _gemm2_kernel(
     recv_src_ptr,
     recv_weight_ptr,
     out_ptr,  # local: [MAX_ROWS, H]; scatter: combine_buf [MAX_T * K, H] on the symmetric heap
+    pscale_ptr,  # fp8 payload: [rows, H // PGROUP] fp32 scales (same rows as out_ptr; same heap as out_ptr)
     heap_bases,
     cur_rank,
     H: tl.constexpr,
     I: tl.constexpr,
     FP8: tl.constexpr,
     SCATTER: tl.constexpr,
+    PAYLOAD_FP8: tl.constexpr,
+    PGROUP: tl.constexpr,
+    PFMAX: tl.constexpr,
+    PINV_FMAX: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -90,6 +98,7 @@ def _gemm2_kernel(
     if SCATTER:
         # byte offset of combine_buf inside this rank's heap; same offset on every rank
         heap_off = tl.cast(out_ptr, tl.uint64) - tl.load(heap_bases + cur_rank)
+        scale_off = tl.cast(pscale_ptr, tl.uint64) - tl.load(heap_bases + cur_rank)
 
     for it in range(0, n_iter):
         w = _xcd_remap(it, pid, grid, NUM_XCDS)
@@ -116,7 +125,18 @@ def _gemm2_kernel(
                 acc = acc * (hs * wt)[:, None] * ws[None, :]
             else:
                 acc = acc * wt[:, None]
-            y = acc.to(tl.bfloat16)
+            NG: tl.constexpr = H // PGROUP  # scale columns per row
+            G: tl.constexpr = BLOCK_N // PGROUP  # scale columns per tile
+            if PAYLOAD_FP8:
+                # fp8 payload with one fp32 scale per PGROUP columns; same rounding as quant_fp8 / torch
+                y3 = tl.reshape(acc, (BLOCK_M, G, PGROUP))
+                psc = tl.maximum(tl.max(tl.abs(y3), axis=2), 1e-12) * PINV_FMAX  # [BLOCK_M, G]
+                q3 = tl.math.div_rn(y3, psc[:, :, None])
+                q3 = round_e4m3_rne(tl.minimum(tl.maximum(q3, -PFMAX), PFMAX))
+                y = tl.reshape(q3, (BLOCK_M, BLOCK_N)).to(out_ptr.dtype.element_ty)
+            else:
+                y = acc.to(out_ptr.dtype.element_ty)
+            gcols = pid_n * G + tl.arange(0, G)
 
             if SCATTER:
                 src = tl.load(recv_src_ptr + rows)
@@ -124,12 +144,18 @@ def _gemm2_kernel(
                 s = tl.where(valid, rank_of(src), cur_rank)
                 j = tl.where(valid, slot_of(src), 0).to(tl.int64)  # not `src & 0xFFFFFF`: kernels/src_code.py
                 base = tl.load(heap_bases + s) + heap_off  # uint64 [BLOCK_M]
-                row_ptr = tl.cast(base, tl.pointer_type(tl.bfloat16)) + j * H
+                row_ptr = tl.cast(base, out_ptr.dtype) + j * H
                 ptrs = row_ptr[:, None] + cols[None, :]
                 ptrs = tl.max_contiguous(tl.multiple_of(ptrs, (1, 16)), (1, 16))
                 tl.store(ptrs, y, mask=valid[:, None])
+                if PAYLOAD_FP8:
+                    sbase = tl.load(heap_bases + s) + scale_off
+                    sptrs = (tl.cast(sbase, pscale_ptr.dtype) + j * NG)[:, None] + gcols[None, :]
+                    tl.store(sptrs, psc, mask=valid[:, None])
             else:
                 tl.store(out_ptr + rows[:, None] * H + cols[None, :], y)
+                if PAYLOAD_FP8:
+                    tl.store(pscale_ptr + rows[:, None] * NG + gcols[None, :], psc)
 
 
 def gemm2(
@@ -146,6 +172,8 @@ def gemm2(
     heap_bases=None,
     rank: int = 0,
     out=None,
+    combine_scale=None,
+    out_scale=None,
     config: Gemm2Config | None = None,
 ):
     """Grouped GEMM2 with weight epilogue; scatter (``combine_buf``) or local (``out``) mode.
@@ -155,8 +183,10 @@ def gemm2(
         w2: [E_loc, H, I] bf16 or fp8; w2_scale: [E_loc, H] fp32 (fp8 only).
         tile_expert: [MAX_TILES] int32; num_tiles: [1] int32 (device).
         recv_weight: [MAX_ROWS] fp32. recv_src: [MAX_ROWS] int32 (scatter mode).
-        combine_buf: symmetric-heap [MAX_T * K, H] bf16; heap_bases: iris heap bases; rank: this rank.
-        out: local mode output [MAX_ROWS, H] bf16.
+        combine_buf: symmetric-heap [MAX_T * K, H] bf16, or fp8 (e4m3fn) with ``combine_scale``
+            [MAX_T * K, H // 128] fp32 on the same heap (one scale per 128 columns); heap_bases: iris heap
+            bases; rank: this rank.
+        out: local mode output [MAX_ROWS, H] bf16, or fp8 with ``out_scale`` [MAX_ROWS, H // 128] fp32.
     Returns: ``out`` (local) or ``combine_buf`` (scatter).
     """
     max_rows, inter = h.shape
@@ -170,16 +200,25 @@ def gemm2(
     scatter = combine_buf is not None
     if scatter:
         assert recv_src is not None and heap_bases is not None
-        assert combine_buf.dtype == torch.bfloat16 and combine_buf.shape[1] == H and combine_buf.is_contiguous()
-        dst = combine_buf
+        assert combine_buf.shape[1] == H and combine_buf.is_contiguous()
+        dst, dst_scale = combine_buf, combine_scale
     else:
         if out is None:
             out = torch.empty((max_rows, H), dtype=torch.bfloat16, device=dev)
-        dst = out
+        dst, dst_scale = out, out_scale
         recv_src = recv_weight  # unused
         heap_bases = tile_expert  # unused
     if not fp8:
         h_scale = w2_scale = recv_weight  # unused
+    payload_fp8 = dst.dtype == torch.float8_e4m3fn
+    if payload_fp8:
+        assert H % PGROUP == 0 and cfg.BLOCK_N % PGROUP == 0
+        assert dst_scale is not None and dst_scale.dtype == torch.float32 and dst_scale.is_contiguous()
+        assert dst_scale.shape == (dst.shape[0], H // PGROUP)
+    else:
+        assert dst.dtype == torch.bfloat16
+        dst_scale = recv_weight  # unused
+    pfmax = float(torch.finfo(torch.float8_e4m3fn).max)
     grid = persistent_grid(cfg.programs_per_cu, dev)
     LAST["kernel"] = _gemm2_kernel[(grid,)](
         h,
@@ -191,12 +230,17 @@ def gemm2(
         recv_src,
         recv_weight,
         dst,
+        dst_scale,
         heap_bases,
         rank,
         H=H,
         I=inter,
         FP8=fp8,
         SCATTER=scatter,
+        PAYLOAD_FP8=payload_fp8,
+        PGROUP=PGROUP,
+        PFMAX=pfmax,
+        PINV_FMAX=float(torch.tensor(1.0 / pfmax, dtype=torch.float32)),
         BLOCK_M=BM,
         BLOCK_N=cfg.BLOCK_N,
         BLOCK_K=cfg.BLOCK_K,

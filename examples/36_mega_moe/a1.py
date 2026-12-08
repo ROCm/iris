@@ -97,7 +97,7 @@ class TritonGemm:
             config=self.cfg1,
         )
 
-    def gemm2_scatter(self, sync, recv, plan, h, h_scale, combine_buf):
+    def gemm2_scatter(self, sync, recv, plan, h, h_scale, combine_buf, combine_scale=None):
         if self.g2_local:
             if not hasattr(self, "_g2_out"):
                 self._g2_out = torch.empty(h.shape[0], combine_buf.shape[1], dtype=torch.bfloat16, device=h.device)
@@ -123,6 +123,7 @@ class TritonGemm:
             recv.weight,
             recv_src=recv.src,
             combine_buf=combine_buf,
+            combine_scale=combine_scale,
             heap_bases=sync.heap_bases,
             rank=sync.rank,
             config=self.cfg2,
@@ -142,8 +143,14 @@ class A1Layer:
         timeout_us: int = 10_000_000,
         weights=None,
         interleave: bool = True,
+        payload: str = "bf16",
     ):
         self.interleave = interleave
+        if payload not in ("bf16", "fp8"):
+            raise ValueError(payload)
+        if payload == "fp8" and gemm != "triton":
+            raise NotImplementedError("fp8 combine payload needs --gemm triton")
+        self.payload = payload
         if numerics not in ("bf16", "fp8"):
             raise ValueError(f"A1 supports bf16 and fp8, not {numerics}")
         self.ctx, self.shape, self.numerics, self.max_tokens = ctx, shape, numerics, max_tokens
@@ -158,7 +165,12 @@ class A1Layer:
         self.sync = SyncState(ctx, timeout_us)
         self.plan = Plan(self.world, shape, max_tokens, self.max_tiles, BM, device, ctx)
         self.recv = Recv(ctx, self.max_rows, H, self.fp8)
-        self.combine_buf = ctx.zeros((max_tokens * K, H), dtype=torch.bfloat16)
+        if payload == "fp8":  # fp8 rows + one fp32 scale per 128 columns (7,392 B/row for H = 7168)
+            self.combine_buf = ctx.zeros((max_tokens * K, H), dtype=torch.float8_e4m3fn)
+            self.combine_scale = ctx.zeros((max_tokens * K, H // 128), dtype=torch.float32)
+        else:
+            self.combine_buf = ctx.zeros((max_tokens * K, H), dtype=torch.bfloat16)
+            self.combine_scale = None
         if self.fp8 is not None:
             self.xq = torch.zeros((max_tokens, H), dtype=self.fp8, device=device)
             self.xs = torch.zeros(max_tokens, dtype=torch.float32, device=device)
@@ -211,12 +223,17 @@ class A1Layer:
                 f"tile_expert range [{int(self.plan.tile_expert[:n].min())}, {int(self.plan.tile_expert[:n].max())}]",
                 flush=True,
             )
-        self.gemm.gemm2_scatter(self.sync, self.recv, self.plan, self.h, self.h_scale, self.combine_buf)
+        if self.combine_scale is None:
+            self.gemm.gemm2_scatter(self.sync, self.recv, self.plan, self.h, self.h_scale, self.combine_buf)
+        else:
+            self.gemm.gemm2_scatter(
+                self.sync, self.recv, self.plan, self.h, self.h_scale, self.combine_buf, self.combine_scale
+            )
         if DEBUG_SYNC:
             rec.next("notify")
         notify_scatter_done(self.sync)
         rec.next("combine")
-        combine(self.sync, self.combine_buf, ids, out)
+        combine(self.sync, self.combine_buf, ids, out, self.combine_scale)
         rec.stop()
         return out
 
@@ -316,6 +333,8 @@ def compare(layer, out, rr, ids):
     """Output and combine payload vs the reference."""
     T, K = ids.shape
     payload = layer.combine_buf[: T * K].view(T, K, -1)
+    if layer.combine_scale is not None:
+        payload = ref.dequant_fp8_groups(payload, layer.combine_scale[: T * K].view(T, K, -1))
     m = ids >= 0
     pay_ref = rr.payload.to(payload.dtype)
     return {
@@ -328,8 +347,10 @@ def compare(layer, out, rr, ids):
 
 def reference(layer, x, w, ids, mode, cache):
     if mode == "dist":
+        if layer.payload != "bf16":
+            raise NotImplementedError("--ref dist models a bf16 payload only; use --ref local")
         return ref.reference_distributed(x, w, ids, layer.shape, layer.weights, layer.numerics)
-    return ref.reference_local(x, w, ids, layer.shape, layer.numerics, cache=cache)
+    return ref.reference_local(x, w, ids, layer.shape, layer.numerics, cache=cache, payload=layer.payload)
 
 
 # --------------------------------------------------------------------------- driver
@@ -387,6 +408,13 @@ def run_graph(layer, shape, tokens, route, numerics_tol, replays, seed, ref_mode
 
 
 TOL = {"bf16": 1e-2, "fp8": 2e-2}  # vs the reference with the same numerics
+# fp8 combine payload: the reference models the same quantization, but GEMM2 rows that differ by ~1% (fp8 GEMM1
+# path) often round to neighbouring e4m3 steps (6.25% apart), so the payload disagrees by ~2-3% (DSV4 EP8: 2.4e-2).
+TOL_FP8_PAYLOAD = 4e-2
+
+
+def tolerance(numerics: str, payload: str) -> float:
+    return TOL_FP8_PAYLOAD if payload == "fp8" else TOL[numerics]
 
 
 def parse_args():
@@ -401,6 +429,7 @@ def parse_args():
     p.add_argument("--iters", type=int, default=5, help="timed eager calls per config")
     p.add_argument("--dispatch-programs", type=int, default=16)
     p.add_argument("--no-interleave", action="store_true", help="source-major rows inside expert segments")
+    p.add_argument("--payload", choices=("bf16", "fp8"), default="bf16", help="combine payload (GEMM2 output)")
     p.add_argument("--ref", choices=("local", "dist", "auto"), default="auto")
     p.add_argument("--heap", type=int, default=0, help="heap size in GiB (default: from the shape)")
     p.add_argument("--seed", type=int, default=1234)
@@ -426,7 +455,9 @@ def main():
     )
     routes = ROUTES if args.route == "all" else args.route.split(",")
     numerics_list = ("bf16", "fp8") if args.numerics == "all" else args.numerics.split(",")
-    ref_mode = args.ref if args.ref != "auto" else ("dist" if args.shape == "dsv4" else "local")
+    ref_mode = (
+        args.ref if args.ref != "auto" else ("dist" if args.shape == "dsv4" and args.payload == "bf16" else "local")
+    )
     replays = [int(r) for r in args.replays.split(",") if r]
     report = []
     ok_all = True
@@ -441,6 +472,7 @@ def main():
             args.capturable,
             args.dispatch_programs,
             interleave=not args.no_interleave,
+            payload=args.payload,
         )
         log("layer ready")
         cache = {}
@@ -458,13 +490,13 @@ def main():
             rr = reference(layer, x, w, ids, ref_mode, cache)
             log(f"{route}: timing")
             row.update(compare(layer, out, rr, ids))
-            row["ok"] = row["stages_ok"] and row["out_rel_l2"] <= TOL[numerics]
+            row["ok"] = row["stages_ok"] and row["out_rel_l2"] <= tolerance(numerics, args.payload)
             if args.iters:
                 row["stage_ms"] = time_stages(layer, x, w, ids, args.iters)
             if replays:
                 log(f"{route}: graph")
                 row["graph"] = run_graph(
-                    layer, shape, tokens, route, TOL[numerics], replays, args.seed, ref_mode, cache
+                    layer, shape, tokens, route, tolerance(numerics, args.payload), replays, args.seed, ref_mode, cache
                 )
                 row["ok"] = row["ok"] and all(v["fails"] == 0 for k, v in row["graph"].items() if k != "replay_ms")
             gathered = [None] * world

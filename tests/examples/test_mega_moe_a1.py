@@ -83,6 +83,31 @@ def test_layer_all_routes(ctx, gemm, numerics):
     ctx.barrier()
 
 
+@pytest.mark.parametrize("numerics", ["bf16", "fp8"])
+def test_layer_fp8_payload(ctx, numerics):
+    """fp8 combine payload (one scale per 128 columns): matches the reference that models the same quantization."""
+    if "triton" not in _gemm_backends():
+        pytest.skip("fp8 payload needs the triton GEMMs")
+    rank, world, device = ctx.get_rank(), ctx.get_num_ranks(), ctx.get_device()
+    tokens = tokens_per_rank(world, list(TOKENS[:world]))
+    layer = a1.A1Layer(ctx, SMALL, max(tokens), numerics, gemm="triton", capturable=True, payload="fp8")
+    cache = {}
+    for route in ROUTES:
+        inputs = a1.all_inputs(SMALL, world, tokens, route, 1234, device)
+        x, w, ids = inputs[rank]
+        out = layer.forward(x, w, ids)
+        torch.cuda.synchronize()
+        layer.sync.check()
+        st = a1.check_stages(layer, inputs)
+        assert st["stages_ok"], (route, st)
+        rr = ref.reference_local(x, w, ids, SMALL, numerics, cache=cache, payload="fp8")
+        cmp = a1.compare(layer, out, rr, ids)
+        assert cmp["out_rel_l2"] <= a1.tolerance(numerics, "fp8"), (route, cmp)
+        assert cmp["payload_rel_l2"] <= a1.tolerance(numerics, "fp8"), (route, cmp)
+    del layer
+    ctx.barrier()
+
+
 @pytest.mark.parametrize("gemm", _gemm_backends())
 def test_graph_replay_changing_routing(ctx, gemm):
     """Capture once, replay with three routings in rotation; no memset of flags between replays."""

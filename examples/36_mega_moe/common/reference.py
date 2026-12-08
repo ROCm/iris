@@ -61,6 +61,19 @@ def quant_fp8_rowwise(x: torch.Tensor, dtype: torch.dtype):
     return q, scale
 
 
+def quant_fp8_groups(x: torch.Tensor, dtype: torch.dtype, group: int = 128):
+    """fp8 with one fp32 scale per ``group`` columns of the last dim (the combine payload format)."""
+    fmax = torch.finfo(dtype).max
+    xg = x.float().unflatten(-1, (-1, group))
+    scale = xg.abs().amax(dim=-1).clamp(min=1e-12) / fmax
+    q = (xg / scale[..., None]).clamp(-fmax, fmax).to(dtype)
+    return q.flatten(-2), scale
+
+
+def dequant_fp8_groups(q: torch.Tensor, scale: torch.Tensor, group: int = 128) -> torch.Tensor:
+    return (q.float().unflatten(-1, (-1, group)) * scale[..., None]).flatten(-2)
+
+
 def dequant_fp8_rowwise(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return q.float() * scale[..., None]
 
@@ -189,17 +202,26 @@ class RefResult:
 
 
 @torch.no_grad()
-def reference_local(x, weights, ids, shape: MoEShape, numerics="bf16", *, seed=WEIGHT_SEED, cache=None) -> RefResult:
+def reference_local(
+    x, weights, ids, shape: MoEShape, numerics="bf16", *, seed=WEIGHT_SEED, cache=None, payload="bf16"
+) -> RefResult:
     """The layer output of one rank's tokens, with no communication.
 
     Experts are generated on demand (one at a time, so the full DSV4 shape fits) unless ``cache``
     (a dict expert -> ExpertWeights with one expert) is given; pass the same dict across calls
     to reuse them.
+
+    ``payload="fp8"`` models an fp8 combine payload: each weighted GEMM2 row is quantized with one scale per 128
+    columns (:func:`quant_fp8_groups`) and dequantized before the sum; ``RefResult.payload`` is then fp32.
     """
     if numerics not in NUMERICS:
         raise ValueError(numerics)
+    if payload not in ("bf16", "fp8"):
+        raise ValueError(payload)
     tokens, topk = ids.shape
-    payload = torch.zeros((tokens, topk, shape.hidden), dtype=_payload_dtype(numerics), device=x.device)
+    pay_fp8 = payload == "fp8"
+    pdtype = torch.float32 if pay_fp8 else _payload_dtype(numerics)
+    payload = torch.zeros((tokens, topk, shape.hidden), dtype=pdtype, device=x.device)
     fp8 = fp8_dtype(x.device) if numerics == "fp8" else None
     flat = ids.reshape(-1).long()
     for e in torch.unique(flat[flat >= 0]).tolist():
@@ -211,6 +233,8 @@ def reference_local(x, weights, ids, shape: MoEShape, numerics="bf16", *, seed=W
             if cache is not None:
                 cache[e] = w
         y = expert_forward(x[t], w, 0, shape, numerics) * weights[t, k, None]
+        if pay_fp8:
+            y = dequant_fp8_groups(*quant_fp8_groups(y, fp8_dtype(x.device)))
         payload[t, k] = y.to(payload.dtype)
     return RefResult(combine_payload(payload, numerics), payload)
 
