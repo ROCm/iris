@@ -88,16 +88,23 @@ def put_tile(
     height,
     src_pitch,
     dst_pitch,
+    elem_size,
     from_rank,
     to_rank,
     heap_bases,
     rdma_ctx,
     context,
+    counter,
     BACKEND: tl.constexpr,
 ):
     """2D strided ``put``: ``height`` rows of ``width_bytes``, ``src_pitch`` bytes
     apart from ``from_ptr`` here, ``dst_pitch`` bytes apart at ``to_ptr``'s
-    counterpart on ``to_rank``. No signal; see ``put_tile_signal``."""
+    counterpart on ``to_rank``, in elements of ``elem_size`` bytes (which must
+    divide the width and both pitches). No signal; see ``put_tile_signal``.
+
+    ``counter``: a local completion counter of the device comm, incremented
+    once the source tile has been read so it may be rewritten (see
+    ``wait_counter``), or -1 for none."""
     tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
     if BACKEND == RCCL_GIN:
         comm = tl.load(rdma_ctx)
@@ -114,6 +121,8 @@ def put_tile(
             src_pitch,
             width_bytes,
             height,
+            elem_size,
+            counter,
         )
 
 
@@ -160,6 +169,7 @@ def put_tile_signal(
     height,
     src_pitch,
     dst_pitch,
+    elem_size,
     from_rank,
     to_rank,
     heap_bases,
@@ -167,12 +177,14 @@ def put_tile_signal(
     context,
     signal_ptr,
     value,
+    counter,
     BACKEND: tl.constexpr,
 ):
     """``put_tile``, then add ``value`` to the heap flag at ``signal_ptr``'s
     counterpart on ``to_rank`` once the tile has landed there. Unlike
     ``put_signal``'s signal ids, the flag is ordinary heap memory the receiver
-    polls with loads; observing it guarantees this tile's data is visible."""
+    polls with loads; observing it guarantees this tile's data is visible.
+    ``counter`` as for ``put_tile``."""
     tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
     if BACKEND == RCCL_GIN:
         comm = tl.load(rdma_ctx)
@@ -189,7 +201,19 @@ def put_tile_signal(
             src_pitch,
             width_bytes,
             height,
+            elem_size,
             win,
             _offset(signal_ptr, from_rank, heap_bases),
             value,
+            counter,
         )
+
+
+@triton.jit
+def wait_counter(rdma_ctx, context, counter, least, BACKEND: tl.constexpr):
+    """Block until local completion counter ``counter`` >= ``least`` (absolute):
+    every ``put_tile`` / ``put_tile_signal`` that incremented it has read its
+    source, which may then be rewritten."""
+    tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
+    if BACKEND == RCCL_GIN:
+        rccl_gin.wait_counter(tl.load(rdma_ctx), context, counter, least)

@@ -186,6 +186,7 @@ def _launch_wave_wait_put_kernel_gin(
                             height,
                             PITCH * elem_size,
                             PITCH * elem_size,
+                            elem_size,
                             cur_rank,
                             dst_rank,
                             heap_bases,
@@ -193,6 +194,7 @@ def _launch_wave_wait_put_kernel_gin(
                             0,
                             completion_signals + cur_rank,
                             1,
+                            -1,
                             BACKEND,
                         )
                     else:
@@ -203,11 +205,13 @@ def _launch_wave_wait_put_kernel_gin(
                             height,
                             PITCH * elem_size,
                             PITCH * elem_size,
+                            elem_size,
                             cur_rank,
                             dst_rank,
                             heap_bases,
                             rdma_ctx,
                             0,
+                            -1,
                             BACKEND,
                         )
 

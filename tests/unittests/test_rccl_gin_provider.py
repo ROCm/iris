@@ -582,11 +582,17 @@ def _rdma_put_tile_to_peers(
 ):
     """Program ``peer``: 2D put of this rank's H x W tile for ``peer`` into ``peer``'s
     ``recv[rank]`` (different pitches on each side), raising the int32 heap flag ``flags[rank]``
-    on ``peer`` behind it: the copy-engine ops' completion pattern."""
+    on ``peer`` behind it -- the copy-engine ops' completion pattern -- and local counter 0 here
+    once the source tile has been read."""
     peer = tl.program_id(0)
     if peer != rank:
-        rdma.put_tile_signal(send + peer * H * SP, recv + rank * H * DP, W * 4, H, SP * 4, DP * 4, rank, peer,
-                             heap_bases, rdma_ctx, 0, flags + rank, 1, BACKEND)  # fmt: skip
+        rdma.put_tile_signal(send + peer * H * SP, recv + rank * H * DP, W * 4, H, SP * 4, DP * 4, 4, rank, peer,
+                             heap_bases, rdma_ctx, 0, flags + rank, 1, 0, BACKEND)  # fmt: skip
+
+
+@triton.jit
+def _rdma_wait_counter(rdma_ctx, least, BACKEND: tl.constexpr):
+    rdma.wait_counter(rdma_ctx, 0, 0, least, BACKEND)
 
 
 @triton.jit
@@ -602,9 +608,10 @@ def _wait_flags(flags, rank, max_polls, timed_out):
 
 def test_rdma_put_tile_signal(rdma_ctx):
     """iris.rdma.device put_tile_signal on RCCL's anvil SDMA backend (NCCL_GIN_TYPE=7): the strided
-    tile lands at the destination pitch, the bytes between rows stay untouched, and the int32 heap
+    tile lands at the destination pitch, the bytes between rows stay untouched, the int32 heap
     flag it raises (one per source, adjacent, so a 64-bit signal would corrupt its neighbour) is
-    seen only after the data."""
+    seen only after the data, and once the local counter says the source was read, rewriting the
+    source does not change what the peer receives."""
     ctx = rdma_ctx
     if not ctx.rdma.gin_available or ctx.rdma.gin_type_name != "anvil_sdma":
         pytest.skip("needs RCCL's anvil SDMA GIN backend (NCCL_GIN_TYPE=7)")
@@ -619,13 +626,15 @@ def test_rdma_put_tile_signal(rdma_ctx):
     recv.fill_(-1)
     flags = ctx.zeros(ws, dtype=torch.int32)
     timed_out = torch.zeros(ws, dtype=torch.int32, device=dev)
-    dc = ctx.rdma.device_comm(signal_count=1)
+    dc = ctx.rdma.device_comm(signal_count=1, counter_count=1)
     try:
         rctx = ctx.rdma.device_context(dc)
+        kw = dict(BACKEND=ctx.rdma.BACKEND_ID, extern_libs=ctx.rdma.extern_libs())
         ctx.barrier()
         _rdma_put_tile_to_peers[(ws,)](send, recv, me, ctx.get_heap_bases(), rctx, flags, H=TILE_H, W=TILE_W,
-                                       SP=SRC_PITCH, DP=DST_PITCH, BACKEND=ctx.rdma.BACKEND_ID, num_warps=4,
-                                       extern_libs=ctx.rdma.extern_libs())  # fmt: skip
+                                       SP=SRC_PITCH, DP=DST_PITCH, num_warps=4, **kw)  # fmt: skip
+        _rdma_wait_counter[(1,)](rctx, ws - 1, num_warps=1, **kw)
+        send.zero_()  # the counter says every source tile was read: rewriting it must not reach the peers
         _wait_flags[(ws,)](flags, me, MAX_POLLS, timed_out)
         torch.cuda.synchronize()
         assert not timed_out.any(), f"no completion flag from ranks {timed_out.nonzero().flatten().tolist()}"

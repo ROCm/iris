@@ -12,147 +12,146 @@ can submit transfers through either of two backends:
   kernels call the GIN device API through Iris's shim
   (`iris/csrc/rccl_gin/iris_gin_device.hip`).
 
-This page lists what the GIN API needs to provide for these ops, and what
-Iris does until it does. Both ops take
+This page lists what Iris needs from the GIN API, measured against the
+`ncclGin::putTile` prototype (rocm-systems branch
+`users/dsidler/gin-tile-api`). Both ops take
 `copy_engine_backend="xio" | "rccl_gin"`. By default they use the backend the
 context was set up for.
 
-## What the ops need
+## What the ops do
 
 | Op | xio submission | GIN submission |
 |---|---|---|
-| all-gather + GEMM | One `SUB_WINDOW_COPY` + `ATOMIC` per (batch, peer), from a submit kernel that enqueues and exits before the GEMM starts. The `ATOMIC` raises the batch's int32 flag in the Iris heap, which the GEMM prologue polls (tritonBLAS `PrologueConfig`). | Same structure: one `putTileSignal` per (batch, peer). |
-| GEMM + all-gather | One `POLL_REGMEM` + N `SUB_WINDOW_COPY` per (launch wave, peer), and one doorbell. The engine waits on the GEMM epilogue's per-wave counter. The last wave adds an `ATOMIC` on the peer's completion flag. | The submit kernel waits for each wave's counter on the GPU, then issues `putTile` per transfer. The last transfer is a `putTileSignal`. It runs on a side stream, concurrently with the GEMM. |
+| all-gather + GEMM | One `SUB_WINDOW_COPY` + `ATOMIC` per (batch, peer). A submit kernel enqueues them and exits before the GEMM starts. The `ATOMIC` raises the batch's int32 flag in the Iris heap, which the GEMM prologue polls (tritonBLAS `PrologueConfig`). | One `putTile` per (batch, peer), with a VA signal on the batch flag. Same structure. |
+| GEMM + all-gather | One `POLL_REGMEM` + N `SUB_WINDOW_COPY` per (launch wave, peer), and one doorbell. The engine waits on the GEMM epilogue's per-wave counter. The last wave adds an `ATOMIC` on the peer's completion flag. | The submit kernel waits for each wave's counter on the GPU, then issues one `putTile` per transfer. The last one carries the VA signal. It runs on a side stream, concurrently with the GEMM. |
 
-These ops do not need an SDMA-side wait-then-put (`POLL_REGMEM`). Where the
-submitter has to wait for the producer, it does so on the GPU.
+Neither op needs an SDMA-side wait-then-put (`POLL_REGMEM`), nor `getTile`.
+Both are push-based, and where a submitter has to wait for the producer, it
+waits on the GPU.
+
+## How Iris calls `putTile`
+
+The shim detects the prototype's signature (`HasPutTile`) and sends each 2-D
+tile as:
+
+```c++
+const size_t extents[2]     = {height, widthBytes / elem};
+const size_t dstStrides[2]  = {dstPitch / elem, 1};
+const size_t srcStrides[2]  = {srcPitch / elem, 1};
+gin.putTile(team, peer, dstWin, dstOff, dstStrides, srcWin, srcOff, srcStrides, extents, 2, elem,
+            ncclGin_WeakVASignalAdd{heapWin, flagOff, 1},   // or ncclGin_None
+            ncclGin_CounterInc{counter},                    // or ncclGin_None
+            ncclCoopCta{});
+```
+
+- **Remote action:** a VA signal that adds to an int32 flag in the Iris heap.
+  The consumers poll int32 flags: tritonBLAS's `PrologueConfig.wait_buffer`
+  and `EpilogueConfig.counter_buffer` must be int32. GIN's indexed signals are
+  uint64 counters in RCCL's own array, so the GEMM cannot poll them.
+- **Local action:** a counter. Its increment means the source tile has been
+  read. Iris waits on it with `waitCounter` before rewriting the source, so the
+  device comm is created with `ginCounterCount` >= 1. The counter is why no
+  separate "signal count" API is needed. One `putTile` carries both the remote
+  flag and local completion.
+- **Without `putTile`** (RCCL 2.30, 2.32), the shim sends one `put` per row,
+  with both actions on the last row. That is correct on anvil, because a
+  peer's puts share one in-order queue. It is slow: one packet and doorbell
+  per row.
+
+Checked so far:
+
+- The shim compiles against the prototype with anvil enabled, and
+  `HasPutTile<ncclGin>` holds there.
+- The bitcode has no device globals.
+- `test_rdma_put_tile_signal` covers the tile layout, the int32 flag and the
+  counter. It has not run yet, because nothing here runs type 7.
 
 ## Requirements
 
-### R1. `putTile` and `putTileSignal`
+### R1. Tile completion in the queue, not by draining it
 
-```c++
-// 2D strided put: `height` rows of `widthBytes`, `srcPitch` bytes apart at the source,
-// `dstPitch` bytes apart at the destination.
-template <typename RemoteAction = ncclGin_None, typename LocalAction = ncclGin_None, typename Coop = ncclCoopThread>
-void ncclGin::putTile(ncclTeam team, int peer,
-                      ncclWindow_t dstWin, size_t dstOffset, size_t dstPitch,
-                      ncclWindow_t srcWin, size_t srcOffset, size_t srcPitch,
-                      size_t widthBytes, size_t height,
-                      RemoteAction remoteAction = {}, LocalAction localAction = {}, Coop coop = {}) const;
+For a tile sent over SDMA, the prototype's `ncclGinApi_PutTile` finishes with
+`emitPutCompletion`. That calls `maybeFenceBeforeSignal`, then
+`fenceBeforeSignal`, which runs `::sdma_anvil::quiet(*handle)`. Then it
+issues the signal as a shader `ipcFlatAtomicAddSys64` and the counter as a
+shader `atomicAdd`. The issuing workgroup therefore blocks until the peer's
+queue drains, once per signalled or counted tile. That is true on MI355X as
+well, because the fused `COPY_LINEAR_WAIT_SIGNAL` path is only taken for
+contiguous puts without a counter.
 
-// putTile, then `signal` on `peer`, queued behind the tile.
-template <typename SignalAction, typename LocalAction = ncclGin_None, typename Coop = ncclCoopThread>
-void ncclGin::putTileSignal(ncclTeam team, int peer,
-                            ncclWindow_t dstWin, size_t dstOffset, size_t dstPitch,
-                            ncclWindow_t srcWin, size_t srcOffset, size_t srcPitch,
-                            size_t widthBytes, size_t height,
-                            SignalAction signal, LocalAction localAction = {}, Coop coop = {}) const;
+For Iris that serialises the submitter:
+
+- all-gather + GEMM: the submitter runs ahead of the GEMM on the same stream.
+  With a quiet per (batch, peer), the GEMM does not start until every transfer
+  has landed, so nothing overlaps.
+- GEMM + all-gather: the submitter stalls once per wave.
+
+Request: when a tile's packets went to SDMA, emit its completion as SDMA
+packets queued behind them, in the same in-order queue, with no `quiet`:
+
+```
+LINEAR_LARGE_SUB_WINDOW ...  →  ATOMIC (remote VA signal)  →  ATOMIC (local counter)
 ```
 
-- **`putTile`.** On anvil SDMA it is one `COPY_LINEAR_SUB_WINDOW` packet. The
-  backend splits it where a field would overflow (rectangle width and height,
-  pitch, and the 128 MiB cap that `kGinPutSegBytes` already applies to linear
-  copies). It also picks the packet's element size from the alignment of the
-  addresses, pitches and width.
-- **`putTileSignal`.** The same copy, followed by the signal as an SDMA
-  `ATOMIC` packet in the same queue. The queue is in order, so the signal
-  lands after the tile, and after every earlier put to that peer on that
-  queue. This needs no `quiet`.
-- **Signal type.** Iris calls `putTileSignal` with `ncclGin_WeakVASignalAdd`,
-  a signal at a window offset; see R2.
+xio does this today on MI300X: a copy packet and an atomic packet in one
+submission. When the coop threads post the boxes in parallel,
+`coop.sync()` already orders them before thread 0 posts the completion
+packets.
 
-The shim detects exactly these signatures (`HasPutTile`,
-`HasPutTileSignal` in `iris_gin_device.hip`). If the final API differs, adjust
-them there.
+### R2. A 32-bit VA signal add
 
-**Until RCCL has them, Iris lowers both to linear puts.** A tile becomes one
-`put` per row, or a single put when both pitches equal the width. The signal
-rides on the put of the last row. This is correct on anvil, because a peer's
-puts share one in-order queue. It costs `height` packets and doorbells per
-tile, though: one batch of the all-gather GEMM, for example 256 rows of
-2 KiB, becomes 256 copies instead of one.
+`signalPeer` adds 64 bits (`ipcFlatAtomicAddSys64` on a `uint64_t*`). Iris's
+flags are adjacent int32s, one per batch or per source. A 64-bit add is
+misaligned on every odd flag, and it adds into the neighbouring flag.
 
-### R2. VA signals on anvil, with a 32-bit add
+Request: a 32-bit operand for VA signals, as a signal action variant or a
+width field in the descriptor. With R1 that becomes the width of the `ATOMIC`
+packet. `test_rdma_put_tile_signal` uses adjacent int32 flags so that it
+catches this.
 
-The consumers poll **int32 flags in the Iris heap**. tritonBLAS's
-`PrologueConfig.wait_buffer` and `EpilogueConfig.counter_buffer` must be
-int32. The prologue polls with plain loads against expected values that
-accumulate across iterations. GIN's indexed signals cannot serve here: they
-are uint64 counters in RCCL's own signal array.
+### R3. One doorbell for many tiles
 
-The GIN API already defines VA signals (`ncclGin_WeakVASignalAdd`,
-`NCCL_GIN_SIGNAL_TYPE_VA`), but the anvil backend ignores the descriptor type
-and always uses `signal.indexedSignal.signalId`.
-
-Request: support VA signals on anvil, with a **32-bit** add. Flags sit 4 bytes
-apart, one per batch or per source. A 64-bit atomic on such a flag is
-misaligned for every odd index, and it adds into the neighbouring flag. The
-operand width could come from a signal action variant, or from a `bits`
-field in the descriptor.
-
-`test_rdma_put_tile_signal` uses adjacent int32 flags so that it catches this.
-
-### R3. The signal as an SDMA packet on every SDMA generation
-
-Today `put` with a signal uses the fused `COPY_LINEAR_WAIT_SIGNAL` packet only
-on OSS7 (`SDMA_IS_OSS7`, MI355X), and only when
-`NCCL_GIN_ANVIL_SDMA_FUSED_SIGNAL=1`. In every other case, MI300X included,
-it runs `quiet` on the queue (the issuing thread spins until the engine
-drains) and then a shader atomic.
-
-`putTileSignal` should queue an `ATOMIC` packet behind the copy instead. xio
-does this on MI300X today. Then a signal never stalls the issuing workgroup,
-and the all-gather submitter queues every batch and exits.
-`ncclGinAnvilSdmaGPUContext::ipcSignalPeer` already describes this mode
-("0=SDMA ATOMIC packet (default)").
-
-### R4. One doorbell for many puts
-
-xio's `wait_then_put_tile_batch` reserves queue space once, writes N
-`SUB_WINDOW_COPY` packets and rings the doorbell once. GIN rings the doorbell
-on every `put`, which means one atomic reservation and one MMIO write each.
-GEMM + all-gather puts a whole launch wave of tiles at a time.
+The submitter for GEMM + all-gather puts a whole launch wave of tiles to a
+peer at once. Each `putTile` reserves queue space and rings the doorbell by
+itself. xio's `wait_then_put_tile_batch` reserves once, writes N packets and
+rings once.
 
 Request either of these:
 
 - An option flag that defers the doorbell, plus a `commit(team, peer)` that
   rings it once. For example, an `ncclGinOptFlags` bit.
-- A batch form of `putTile` that takes arrays of offsets, widths and heights,
-  matching the per-wave transfer lists Iris already builds.
+- A batch form of `putTile` that takes arrays of offsets and extents, matching
+  the per-wave transfer lists Iris already builds.
 
-### R5. Packaging and build switches
+### R4. Packaging
 
-- ROCm 10.2's RCCL (2.32.3) brings up type 7 on the host. It does not ship the
-  `librccl-gin` plugin, though, or the device header that
-  `gin_anvil_sdma.h` includes (`sdma/anvil_device.hpp`). Please ship both with
-  RCCL's headers and library.
-- `NCCL_GIN_ANVIL_SDMA_ENABLE` defaults to 1 only when `ENABLE_ROCSHMEM_GIN`
-  is defined. Anvil SDMA does not depend on rocSHMEM. Please give it its own
-  default, or turn it on whenever the header is present. Iris's `build.sh`
-  works around this with `ANVIL_SDMA=auto|on|off`
-  (`IRIS_RCCL_GIN_ANVIL_SDMA`). `auto` defines the macro when it finds
+- **The enable switch.** The prototype's `rccl_gin_config.h` exports
+  `NCCL_GIN_ANVIL_SDMA_AVAILABLE`, so consumers enable the backend from the
+  install. Iris's `build.sh` follows that file when it is present
+  (`ANVIL_SDMA=auto`). For older RCCLs it falls back to looking for
   `sdma/anvil_device.hpp`.
+- **The device header.** The anvil device header lives in rocSHMEM
+  (`projects/rocshmem/src/sdma/anvil_device.hpp`). It has to be installed with
+  RCCL's headers whenever the backend is available. ROCm 10.2 ships neither
+  the header nor the `librccl-gin` plugin.
 
-### R6. Linkable into a Triton module
+### R5. Linkable into a Triton module
 
 Iris links the shim's bitcode into each Triton kernel's module, which is
 loaded on its own:
 
 - **No device globals or `__constant__` state** in the anvil device code.
-  Nothing would initialise them. `build.sh` warns if the bitcode has any.
+  Nothing would initialise them. The prototype meets this today, and
+  `build.sh` warns if that changes.
 - **No intrinsics that exist only in AMD's LLVM fork.** Triton uses upstream
-  LLVM. The proxy backend's `__builtin_amdgcn_global_store_b128` was the
-  previous case (see "Building the shim" in [RCCL GIN](rccl-gin.md)).
+  LLVM.
 
-### R7. Nice to have
+### R6. Nice to have
 
-- **SDMA to self.** Iris copies the local shard with a device copy. A queue to
-  the own rank would keep every transfer of the op on the copy engines.
+- **SDMA to self.** Iris copies the local shard with a device copy.
 - **Engine and channel choice per put.** The backend forces one channel per
-  peer and picks it from the block and warp id. xio lets the caller pick the
-  channel. Spreading peers or batches over the several SDMA engines per link
-  is a bandwidth lever.
+  peer. Spreading peers or batches over the several SDMA engines per link is
+  a bandwidth lever.
 
 ## Running it
 

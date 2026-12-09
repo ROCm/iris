@@ -105,71 +105,59 @@ __device__ inline void publish_descriptor() {}
 #endif
 
 
-// Whether this RCCL's ncclGin has putTile: a 2D strided put the backend issues
-// as one copy (anvil SDMA: one SUB_WINDOW_COPY packet). Proposed in
-// docs/conceptual/rccl-gin-sdma-requirements.md, so the signature below is the
-// proposed one; detected rather than keyed on a version, like the timed flush.
+// Whether this RCCL's ncclGin has putTile (an N-D strided put; RCCL's anvil SDMA
+// backend issues each 2-D/3-D box as one SUB_WINDOW packet). Detected on its
+// signature rather than keyed on a version, like the timed flush.
 template <typename G, typename = void>
 struct HasPutTile : std::false_type {};
 template <typename G>
 struct HasPutTile<G, std::void_t<decltype(std::declval<G const&>().putTile(
-                         std::declval<ncclTeam>(), int{}, ncclWindow_t{}, size_t{}, size_t{}, ncclWindow_t{}, size_t{},
-                         size_t{}, size_t{}, size_t{}, ncclGin_None{}, ncclGin_None{}, ncclCoopCta{}))>>
-    : std::true_type {};
+                         std::declval<ncclTeam>(), int{}, ncclWindow_t{}, size_t{}, std::declval<size_t const*>(),
+                         ncclWindow_t{}, size_t{}, std::declval<size_t const*>(), std::declval<size_t const*>(), int{},
+                         size_t{}, ncclGin_None{}, ncclGin_None{}, ncclCoopCta{}))>> : std::true_type {};
 
-// Whether this RCCL's ncclGin has putTileSignal: putTile plus a signal the backend
-// queues behind the copy (anvil SDMA: in the same in-order queue, so the signal
-// lands after the tile). Same proposed signature as putTile, with the signal
-// action in place of the remote action.
-template <typename G, typename = void>
-struct HasPutTileSignal : std::false_type {};
-template <typename G>
-struct HasPutTileSignal<G, std::void_t<decltype(std::declval<G const&>().putTileSignal(
-                               std::declval<ncclTeam>(), int{}, ncclWindow_t{}, size_t{}, size_t{}, ncclWindow_t{},
-                               size_t{}, size_t{}, size_t{}, size_t{}, ncclGin_WeakVASignalAdd{}, ncclGin_None{},
-                               ncclCoopCta{}))>> : std::true_type {};
-
-template <typename G>
+// A 2-D tile: `height` rows of `width` bytes, rows `src_pitch` / `dst_pitch`
+// bytes apart; `elem` divides all three. `remote` (a signal) is delivered once
+// the whole tile has landed on `peer`, `local` (a counter) once the whole
+// source tile has been read.
+template <typename G, typename Remote, typename Local>
 __device__ void put_tile_impl(G const& gin, ncclTeam team, int peer, ncclWindow_t dst_win, size_t dst_off,
                               size_t dst_pitch, ncclWindow_t src_win, size_t src_off, size_t src_pitch, size_t width,
-                              size_t height) {
-  if (width == src_pitch && width == dst_pitch) {
-    // Both sides dense: the tile is one contiguous range.
-    gin.put(team, peer, dst_win, dst_off, src_win, src_off, width * height, ncclGin_None{}, ncclGin_None{},
-            ncclCoopCta{});
-  } else if constexpr (HasPutTile<G>::value) {
-    gin.putTile(team, peer, dst_win, dst_off, dst_pitch, src_win, src_off, src_pitch, width, height, ncclGin_None{},
-                ncclGin_None{}, ncclCoopCta{});
+                              size_t height, size_t elem, Remote remote, Local local) {
+  if constexpr (HasPutTile<G>::value) {
+    const size_t extents[2] = {height, width / elem};
+    const size_t dst_strides[2] = {dst_pitch / elem, 1};
+    const size_t src_strides[2] = {src_pitch / elem, 1};
+    gin.putTile(team, peer, dst_win, dst_off, dst_strides, src_win, src_off, src_strides, extents, 2, elem, remote,
+                local, ncclCoopCta{});
+  } else if ((width == src_pitch && width == dst_pitch) || height <= 1) {
+    // Dense on both sides: one contiguous range.
+    gin.put(team, peer, dst_win, dst_off, src_win, src_off, width * height, remote, local, ncclCoopCta{});
   } else {
-    // No 2D put in this RCCL: one linear put per row. Correct, but one copy
-    // (on anvil SDMA, one packet and doorbell) per row.
-    for (size_t r = 0; r < height; ++r) {
+    // No putTile in this RCCL: one put per row, the actions on the last. On
+    // anvil SDMA a peer's puts share one in-order queue, so they follow every row.
+    for (size_t r = 0; r + 1 < height; ++r) {
       gin.put(team, peer, dst_win, dst_off + r * dst_pitch, src_win, src_off + r * src_pitch, width, ncclGin_None{},
               ncclGin_None{}, ncclCoopCta{});
     }
+    const size_t last = height - 1;
+    gin.put(team, peer, dst_win, dst_off + last * dst_pitch, src_win, src_off + last * src_pitch, width, remote, local,
+            ncclCoopCta{});
   }
 }
 
-// putTile + a VA signal: add `signal.value` at (signal.signalWindow,
-// signal.signalOffset) on `peer` once the tile has landed.
-template <typename G>
-__device__ void put_tile_signal_impl(G const& gin, ncclTeam team, int peer, ncclWindow_t dst_win, size_t dst_off,
-                                     size_t dst_pitch, ncclWindow_t src_win, size_t src_off, size_t src_pitch,
-                                     size_t width, size_t height, ncclGin_WeakVASignalAdd signal) {
-  if constexpr (HasPutTileSignal<G>::value) {
-    gin.putTileSignal(team, peer, dst_win, dst_off, dst_pitch, src_win, src_off, src_pitch, width, height, signal,
-                      ncclGin_None{}, ncclCoopCta{});
-  } else if (width == src_pitch && width == dst_pitch) {
-    gin.put(team, peer, dst_win, dst_off, src_win, src_off, width * height, signal, ncclGin_None{}, ncclCoopCta{});
+// put_tile_impl with the local counter `counter`, or none if it is negative.
+// `counter` must be the same on every thread (it is a kernel-uniform argument).
+template <typename G, typename Remote>
+__device__ void put_tile_counted(G const& gin, ncclTeam team, int peer, ncclWindow_t dst_win, size_t dst_off,
+                                 size_t dst_pitch, ncclWindow_t src_win, size_t src_off, size_t src_pitch, size_t width,
+                                 size_t height, size_t elem, Remote remote, int32_t counter) {
+  if (counter < 0) {
+    put_tile_impl(gin, team, peer, dst_win, dst_off, dst_pitch, src_win, src_off, src_pitch, width, height, elem,
+                  remote, ncclGin_None{});
   } else {
-    // No putTileSignal in this RCCL: the tile without its last row, then the last
-    // row carrying the signal. On anvil SDMA one in-order queue per peer carries
-    // both, so the signal still follows every row.
-    if (height > 1) put_tile_impl(gin, team, peer, dst_win, dst_off, dst_pitch, src_win, src_off, src_pitch, width,
-                                  height - 1);
-    size_t last = height == 0 ? 0 : height - 1;
-    gin.put(team, peer, dst_win, dst_off + last * dst_pitch, src_win, src_off + last * src_pitch,
-            height == 0 ? 0 : width, signal, ncclGin_None{}, ncclCoopCta{});
+    put_tile_impl(gin, team, peer, dst_win, dst_off, dst_pitch, src_win, src_off, src_pitch, width, height, elem,
+                  remote, ncclGin_CounterInc{static_cast<ncclGinCounter_t>(counter)});
   }
 }
 
@@ -240,36 +228,53 @@ __device__ int32_t iris_gin_put_signal(int64_t comm, int32_t context, int32_t pe
   return 0;
 }
 
-// 2D strided write: `height` rows of `width` bytes, `src_pitch` bytes apart at
+// 2-D strided write: `height` rows of `width` bytes, `src_pitch` bytes apart at
 // (src_win, src_off) here and `dst_pitch` bytes apart at (dst_win, dst_off) on
-// world rank `peer`. No signal.
+// world rank `peer`, in elements of `elem` bytes (which divides width and both
+// pitches). No signal. If `counter` >= 0, local counter `counter` is
+// incremented once the source tile has been read.
 __device__ int32_t iris_gin_put_tile(int64_t comm, int32_t context, int32_t peer, int64_t dst_win, int64_t dst_off,
                                      int64_t dst_pitch, int64_t src_win, int64_t src_off, int64_t src_pitch,
-                                     int64_t width, int64_t height) {
+                                     int64_t width, int64_t height, int64_t elem, int32_t counter) {
   ncclDevComm const& dc = as_comm(comm);
   ncclGin gin{dc, context};
-  put_tile_impl(gin, ncclTeamWorld(dc), peer, as_win(dst_win), static_cast<size_t>(dst_off),
-                static_cast<size_t>(dst_pitch), as_win(src_win), static_cast<size_t>(src_off),
-                static_cast<size_t>(src_pitch), static_cast<size_t>(width), static_cast<size_t>(height));
+  put_tile_counted(gin, ncclTeamWorld(dc), peer, as_win(dst_win), static_cast<size_t>(dst_off),
+                   static_cast<size_t>(dst_pitch), as_win(src_win), static_cast<size_t>(src_off),
+                   static_cast<size_t>(src_pitch), static_cast<size_t>(width), static_cast<size_t>(height),
+                   static_cast<size_t>(elem), ncclGin_None{}, counter);
   publish_descriptor();
   return 0;
 }
 
-// iris_gin_put_tile, then add `value` at (sig_win, sig_off) on `peer` (a VA
-// signal: a flag in a registered window, such as the Iris heap) after the tile
-// has landed.
+// iris_gin_put_tile, then add `value` at (sig_win, sig_off) on `peer` -- a VA
+// signal: a flag in a registered window, such as the Iris heap -- once the
+// tile has landed there.
 __device__ int32_t iris_gin_put_tile_signal(int64_t comm, int32_t context, int32_t peer, int64_t dst_win,
                                             int64_t dst_off, int64_t dst_pitch, int64_t src_win, int64_t src_off,
-                                            int64_t src_pitch, int64_t width, int64_t height, int64_t sig_win,
-                                            int64_t sig_off, int64_t value) {
+                                            int64_t src_pitch, int64_t width, int64_t height, int64_t elem,
+                                            int64_t sig_win, int64_t sig_off, int64_t value, int32_t counter) {
   ncclDevComm const& dc = as_comm(comm);
   ncclGin gin{dc, context};
-  put_tile_signal_impl(gin, ncclTeamWorld(dc), peer, as_win(dst_win), static_cast<size_t>(dst_off),
-                       static_cast<size_t>(dst_pitch), as_win(src_win), static_cast<size_t>(src_off),
-                       static_cast<size_t>(src_pitch), static_cast<size_t>(width), static_cast<size_t>(height),
-                       ncclGin_WeakVASignalAdd{as_win(sig_win), static_cast<size_t>(sig_off),
-                                               static_cast<uint64_t>(value)});
+  put_tile_counted(gin, ncclTeamWorld(dc), peer, as_win(dst_win), static_cast<size_t>(dst_off),
+                   static_cast<size_t>(dst_pitch), as_win(src_win), static_cast<size_t>(src_off),
+                   static_cast<size_t>(src_pitch), static_cast<size_t>(width), static_cast<size_t>(height),
+                   static_cast<size_t>(elem),
+                   ncclGin_WeakVASignalAdd{as_win(sig_win), static_cast<size_t>(sig_off), static_cast<uint64_t>(value)},
+                   counter);
   publish_descriptor();
+  return 0;
+}
+
+__device__ int64_t iris_gin_read_counter(int64_t comm, int32_t context, int32_t counter) {
+  ncclGin gin{as_comm(comm), context};
+  return static_cast<int64_t>(gin.readCounter(static_cast<ncclGinCounter_t>(counter)));
+}
+
+// Block the program until local counter `counter` reaches at least `least`:
+// every put that incremented it has read its source, which may be rewritten.
+__device__ int32_t iris_gin_wait_counter(int64_t comm, int32_t context, int32_t counter, int64_t least) {
+  ncclGin gin{as_comm(comm), context};
+  gin.waitCounter(ncclCoopCta{}, static_cast<ncclGinCounter_t>(counter), static_cast<uint64_t>(least));
   return 0;
 }
 

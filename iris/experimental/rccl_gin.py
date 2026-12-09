@@ -416,13 +416,17 @@ _lsa_ptr = _extern("iris_gin_lsa_ptr", [_i64, _i64, _i32], _i64)
 _put = _extern("iris_gin_put", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64], _i32)
 _put_value = _extern("iris_gin_put_value", [_i64, _i32, _i32, _i64, _i64, _i64], _i32)
 _put_signal = _extern("iris_gin_put_signal", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i32, _i64], _i32)
-_put_tile = _extern("iris_gin_put_tile", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64], _i32)
-_flush = _extern("iris_gin_flush", [_i64, _i32], _i32)
+_put_tile = _extern(
+    "iris_gin_put_tile", [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i32], _i32
+)
 _put_tile_signal = _extern(
     "iris_gin_put_tile_signal",
-    [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64],
+    [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i32],
     _i32,
 )
+_read_counter = _extern("iris_gin_read_counter", [_i64, _i32, _i32], _i64)
+_wait_counter = _extern("iris_gin_wait_counter", [_i64, _i32, _i32, _i64], _i32)
+_flush = _extern("iris_gin_flush", [_i64, _i32], _i32)
 _flush_timeout = _extern("iris_gin_flush_timeout", [_i64, _i32, _i64], _i32)
 _read_signal = _extern("iris_gin_read_signal", [_i64, _i32, _i32], _i64)
 _wait_signal = _extern("iris_gin_wait_signal", [_i64, _i32, _i32, _i64], _i32)
@@ -483,14 +487,20 @@ def put_signal(comm, context, peer, dst_win, dst_offset, src_win, src_offset, nb
 
 
 @triton.jit
-def put_tile(comm, context, peer, dst_win, dst_offset, dst_pitch, src_win, src_offset, src_pitch, width, height):
+def put_tile(
+    comm, context, peer, dst_win, dst_offset, dst_pitch, src_win, src_offset, src_pitch, width, height, elem_size,
+    counter,
+):  # fmt: skip
     """2D strided ``put``: ``height`` rows of ``width`` bytes, ``src_pitch`` bytes
     apart from ``src_win+src_offset`` here, ``dst_pitch`` bytes apart at
-    ``dst_win+dst_offset`` on world rank ``peer``. No signal.
+    ``dst_win+dst_offset`` on world rank ``peer``, in elements of ``elem_size``
+    bytes (which must divide ``width`` and both pitches). No signal. If
+    ``counter`` >= 0, local counter ``counter`` is incremented once the source
+    tile has been read (see ``wait_counter``); -1 for none.
 
-    One backend copy if this RCCL has ``ncclGin::putTile``, else one ``put``
-    per row (a dense tile, with both pitches equal to ``width``, is always one
-    put). See docs/conceptual/rccl-gin-sdma-requirements.md."""
+    ``ncclGin::putTile`` if this RCCL has it (the anvil SDMA backend sends a
+    2-D tile as SUB_WINDOW packets), else one ``put`` per row with the counter
+    on the last. See docs/conceptual/rccl-gin-sdma-requirements.md."""
     _put_tile(
         tl.cast(comm, tl.int64),
         tl.cast(context, tl.int32),
@@ -503,20 +513,22 @@ def put_tile(comm, context, peer, dst_win, dst_offset, dst_pitch, src_win, src_o
         tl.cast(src_pitch, tl.int64),
         tl.cast(width, tl.int64),
         tl.cast(height, tl.int64),
+        tl.cast(elem_size, tl.int64),
+        tl.cast(counter, tl.int32),
     )
 
 
 @triton.jit
 def put_tile_signal(
-    comm, context, peer, dst_win, dst_offset, dst_pitch, src_win, src_offset, src_pitch, width, height, sig_win,
-    sig_offset, value,
+    comm, context, peer, dst_win, dst_offset, dst_pitch, src_win, src_offset, src_pitch, width, height, elem_size,
+    sig_win, sig_offset, value, counter,
 ):  # fmt: skip
     """``put_tile``, then add ``value`` at ``sig_win+sig_offset`` on ``peer`` (a VA
-    signal: a flag in a registered window) once the tile has landed.
+    signal: a flag in a registered window) once the whole tile has landed.
 
-    ``ncclGin::putTileSignal`` if this RCCL has it, else the tile's rows with
-    the signal on the last one, which on the anvil SDMA backend share one
-    in-order queue per peer."""
+    ``ncclGin::putTile`` with a ``ncclGin_WeakVASignalAdd`` remote action if
+    this RCCL has it, else the tile's rows with the signal on the last one,
+    which on the anvil SDMA backend share one in-order queue per peer."""
     _put_tile_signal(
         tl.cast(comm, tl.int64),
         tl.cast(context, tl.int32),
@@ -529,9 +541,26 @@ def put_tile_signal(
         tl.cast(src_pitch, tl.int64),
         tl.cast(width, tl.int64),
         tl.cast(height, tl.int64),
+        tl.cast(elem_size, tl.int64),
         tl.cast(sig_win, tl.int64),
         tl.cast(sig_offset, tl.int64),
         tl.cast(value, tl.int64),
+        tl.cast(counter, tl.int32),
+    )
+
+
+@triton.jit
+def read_counter(comm, context, counter):
+    """Current value of local counter ``counter`` (56 bits, as RCCL reports it)."""
+    return _read_counter(tl.cast(comm, tl.int64), tl.cast(context, tl.int32), tl.cast(counter, tl.int32))
+
+
+@triton.jit
+def wait_counter(comm, context, counter, least):
+    """Block until local counter ``counter`` >= ``least`` (absolute): every put
+    that incremented it has read its source, which may then be rewritten."""
+    _wait_counter(
+        tl.cast(comm, tl.int64), tl.cast(context, tl.int32), tl.cast(counter, tl.int32), tl.cast(least, tl.int64)
     )
 
 
@@ -649,6 +678,7 @@ class DeviceComm:
     world_size: int
     lsa_rank: int
     lsa_size: int
+    counter_count: int = 0
     _handle: int = field(default=0, repr=False)  # host-side handle, for destroy_device_comm
 
     @property
@@ -865,7 +895,7 @@ class RcclGinProvider:
 
     # ── device comm ─────────────────────────────────────────────────────────
 
-    def _create_devcomm(self, context_count: int, signal_count: int) -> DeviceComm:
+    def _create_devcomm(self, context_count: int, signal_count: int, counter_count: int = 0) -> DeviceComm:
         handle, dev = ctypes.c_void_p(), ctypes.c_void_p()
         ctx, rank, nranks, lsa_rank, lsa_size = (ctypes.c_int() for _ in range(5))
         self._check(
@@ -874,7 +904,7 @@ class RcclGinProvider:
                 1 if self.gin_connection == "rail" else 0,
                 context_count,
                 signal_count,
-                0,
+                counter_count,
                 ctypes.byref(handle),
                 ctypes.byref(dev),
                 ctypes.byref(ctx),
@@ -896,15 +926,18 @@ class RcclGinProvider:
             ptr=dev.value,
             context_count=ctx.value,
             signal_count=signal_count,
+            counter_count=counter_count,
             rank=rank.value,
             world_size=nranks.value,
             lsa_rank=lsa_rank.value,
             lsa_size=lsa_size.value,
         )
 
-    def device_comm(self, signal_count: int, context_count: int = 1) -> DeviceComm:
+    def device_comm(self, signal_count: int, context_count: int = 1, counter_count: int = 0) -> DeviceComm:
         """Collectively create a device communicator with ``signal_count``
-        signals (ids ``0..signal_count-1``) and GIN connected as
+        signals (ids ``0..signal_count-1``), ``counter_count`` local
+        completion counters (ids ``0..counter_count-1``, see
+        ``put_tile``/``wait_counter``) and GIN connected as
         ``gin_connection`` says: to every rank, or along rails only, in which
         case the GIN device functions may only target ranks ``gin_reachable``.
 
@@ -914,7 +947,7 @@ class RcclGinProvider:
         """
         if not self.gin_available:
             return self._create_devcomm(context_count=0, signal_count=0)
-        dc = self._create_devcomm(context_count=context_count, signal_count=signal_count)
+        dc = self._create_devcomm(context_count=context_count, signal_count=signal_count, counter_count=counter_count)
         if dc.context_count < 1:
             raise RuntimeError("RCCL granted no GIN contexts")
         return dc
@@ -1043,9 +1076,11 @@ class RcclGinBackend(RdmaBackend):
         amap = self.heap_window.address_map
         return HeapRegion(tensor=self.heap_window.tensor, peer_bases=amap.peer_bases.tolist(), direct=amap.direct)
 
-    def device_comm(self, signal_count: int, context_count: int = 1) -> DeviceComm:
+    def device_comm(self, signal_count: int, context_count: int = 1, counter_count: int = 0) -> DeviceComm:
         """Collective; see :meth:`RcclGinProvider.device_comm`."""
-        return self.provider.device_comm(signal_count=signal_count, context_count=context_count)
+        return self.provider.device_comm(
+            signal_count=signal_count, context_count=context_count, counter_count=counter_count
+        )
 
     def device_context(self, dc: DeviceComm) -> torch.Tensor:
         """The ``rdma_ctx`` kernel argument for :mod:`iris.rdma.device`: int64

@@ -50,12 +50,19 @@ INCS=(-I "${RCCL_HOME}/include" -I "${RCCL_HOME}/include/rccl" -I "${ROCM_PATH}/
 # ANVIL_SDMA compiles in RCCL's anvil SDMA GIN backend (NCCL_GIN_TYPE=7), which
 # RCCL's headers leave out unless ENABLE_ROCSHMEM_GIN is defined. Without it the
 # shim's backend switch has no case for type 7, and every call on a type-7
-# communicator is unreachable code. auto (default) enables it when the RCCL
-# install ships the backend's device header (sdma/anvil_device.hpp).
+# communicator is unreachable code. auto (default) follows the RCCL install:
+# NCCL_GIN_ANVIL_SDMA_AVAILABLE in its generated nccl_device/gin/rccl_gin_config.h
+# where it has one (newer RCCL), else whether it ships the backend's device
+# header (sdma/anvil_device.hpp, from rocSHMEM).
 ANVIL_SDMA="${ANVIL_SDMA:-auto}"
 if [ "$ANVIL_SDMA" = auto ]; then
   ANVIL_SDMA=off
   for d in "${RCCL_HOME}/include" "${RCCL_HOME}/include/rccl"; do
+    cfg="$d/nccl_device/gin/rccl_gin_config.h"
+    if [ -f "$cfg" ]; then
+      if grep -Eq '^#define[[:space:]]+NCCL_GIN_ANVIL_SDMA_AVAILABLE[[:space:]]+1' "$cfg"; then ANVIL_SDMA=on; fi
+      break
+    fi
     if [ -f "$d/sdma/anvil_device.hpp" ]; then ANVIL_SDMA=on; fi
   done
 fi

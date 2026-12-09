@@ -150,6 +150,7 @@ def _batch_submit_kernel_gin(
                 tile_height,
                 stride_am * elem_size,
                 stride_sa_m * elem_size,
+                elem_size,
                 cur_rank,
                 dst_rank,
                 heap_bases_ptr,
@@ -157,6 +158,7 @@ def _batch_submit_kernel_gin(
                 0,
                 flags_ptr + batch_id,
                 1,
+                -1,
                 BACKEND,
             )
 
