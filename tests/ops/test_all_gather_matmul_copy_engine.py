@@ -18,6 +18,7 @@ import iris
 from iris.ops.all_gather_matmul_copy_engine import (
     all_gather_matmul_copy_engine,
     all_gather_matmul_copy_engine_preamble,
+    all_gather_matmul_copy_engine_prepost_transfers,
 )
 from tritonblas.matmul import _make_matmul_selector
 
@@ -73,10 +74,13 @@ def _make_selector(M, N, K, dtype, device):
     ],
 )
 @pytest.mark.parametrize("device_initiated", [False, True])
-def test_all_gather_matmul_copy_engine(dtype, atol, rtol, M, K_local, N, device_initiated):
+@pytest.mark.parametrize("prepost", [False, True])
+def test_all_gather_matmul_copy_engine(dtype, atol, rtol, M, K_local, N, device_initiated, prepost):
     """Test all_gather_matmul_copy_engine against torch all_gather + matmul."""
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
+    if prepost and device_initiated:
+        pytest.skip("prepost only applies to host-initiated transfers")
 
     heap_size = 2**33
     ctx = iris.iris(heap_size, engines=("sdma",))
@@ -101,26 +105,35 @@ def test_all_gather_matmul_copy_engine(dtype, atol, rtol, M, K_local, N, device_
 
     workspace = all_gather_matmul_copy_engine_preamble(ctx, A_sharded_shmem, B_shmem, selector=selector)
 
-    ctx.barrier()
+    # Two calls on one workspace exercise the trigger / prepost generation pairing and the GEMM's wait counters.
+    for iteration in range(2):
+        output.zero_()
+        torch.cuda.synchronize()
+        ctx.barrier()
 
-    all_gather_matmul_copy_engine(
-        ctx,
-        output,
-        A_sharded_shmem,
-        B_shmem,
-        workspace=workspace,
-        device_initiated=device_initiated,
-        trace=False,
-    )
+        if prepost:
+            all_gather_matmul_copy_engine_prepost_transfers(ctx, A_sharded_shmem, workspace)
 
-    torch.cuda.synchronize()
-    ctx.barrier()
+        all_gather_matmul_copy_engine(
+            ctx,
+            output,
+            A_sharded_shmem,
+            B_shmem,
+            workspace=workspace,
+            device_initiated=device_initiated,
+            copy_engine_transfers_preposted=prepost,
+            trace=False,
+        )
 
-    max_diff = (output - ref_output).abs().max().item()
-    assert torch.allclose(output, ref_output, atol=atol, rtol=rtol), (
-        f"Rank {rank}: Max diff {max_diff}, expected < {atol} "
-        f"(device_initiated={device_initiated}, M={M}, K_local={K_local}, N={N})"
-    )
+        torch.cuda.synchronize()
+        ctx.barrier()
+
+        max_diff = (output - ref_output).abs().max().item()
+        assert torch.allclose(output, ref_output, atol=atol, rtol=rtol), (
+            f"Rank {rank}: Max diff {max_diff}, expected < {atol} "
+            f"(device_initiated={device_initiated}, prepost={prepost}, iteration={iteration}, "
+            f"M={M}, K_local={K_local}, N={N})"
+        )
 
     # Clean up to prevent OOM in subsequent tests
     ctx.barrier()
