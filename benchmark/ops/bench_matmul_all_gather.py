@@ -9,6 +9,14 @@ import iris.bench as bench
 from iris.ops import FusedConfig
 
 
+def _make_inputs(ctx, M_local, N, K, dtype):
+    # Per-rank seed for A (each rank holds a different shard); shared seed for B.
+    rank = ctx.get_rank()
+    A = ctx.randn((M_local, K), dtype=dtype, generator=torch.Generator("cuda").manual_seed(42 + rank))
+    B = ctx.randn((K, N), dtype=dtype, generator=torch.Generator("cuda").manual_seed(123))
+    return A, B
+
+
 @bench.register
 @bench.axis("num_ranks", [2, 4, 8])
 @bench.axis("M_local", [1024, 4096, 16384])
@@ -21,9 +29,7 @@ def matmul_all_gather(state, ctx):
     world_size = ctx.get_num_ranks()
     M = M_local * world_size
 
-    A = ctx.zeros((M_local, K), dtype=dtype)
-    A.fill_(1.0)
-    B = torch.randn((K, N), device="cuda", dtype=dtype)
+    A, B = _make_inputs(ctx, M_local, N, K, dtype)
     C = ctx.zeros((M, N), dtype=dtype)
 
     config = FusedConfig()
