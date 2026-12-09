@@ -1292,6 +1292,7 @@ class Iris:
         signal_value: int = 1,
         async_op: bool = False,
         channel: int = 0,
+        signal_bits: int = 32,
     ):
         """
         2D tile transfer with optional wait/signal (sub-window copy).
@@ -1313,6 +1314,8 @@ class Iris:
             wait_value: Expected value for wait_flag
             signal_flag: Optional REMOTE flag pointer to atomic-add after transfer (already translated)
             signal_value: Value to add to signal_flag
+            signal_bits: Width of signal_flag's atomic add, 32 or 64, when signal_flag is an address
+                (a tensor's dtype decides otherwise)
             async_op: If True, don't wait for completion
             channel: SDMA channel to use
 
@@ -1329,7 +1332,7 @@ class Iris:
         src_gpu, dst_gpu = self._copy_engine_devices(to_rank)
 
         wait_ptr, wait_bits = self._flag_pointer_and_bits(wait_flag, default_bits=32)
-        signal_ptr, signal_bits = self._flag_pointer_and_bits(signal_flag, default_bits=32)
+        signal_ptr, signal_bits = self._flag_pointer_and_bits(signal_flag, default_bits=signal_bits)
 
         has_wait = wait_ptr != 0
         has_signal = signal_ptr != 0
@@ -1380,6 +1383,7 @@ class Iris:
         signal_value: int = 1,
         async_op: bool = False,
         channel: int = 0,
+        signal_bits: int = 32,
     ):
         """
         Batched 2D tile transfer with optional shared wait/signal.
@@ -1399,6 +1403,8 @@ class Iris:
             wait_value: Expected value for wait_flag
             signal_flag: Optional REMOTE flag pointer to atomic-add after all transfers
             signal_value: Value to add to signal_flag
+            signal_bits: Width of signal_flag's atomic add, 32 or 64, when signal_flag is an address
+                (a tensor's dtype decides otherwise)
             async_op: If True, don't wait for completion
             channel: SDMA channel to use
         """
@@ -1413,7 +1419,7 @@ class Iris:
             )
 
         wait_ptr, wait_bits = self._flag_pointer_and_bits(wait_flag, default_bits=32)
-        signal_ptr, signal_bits = self._flag_pointer_and_bits(signal_flag, default_bits=32)
+        signal_ptr, signal_bits = self._flag_pointer_and_bits(signal_flag, default_bits=signal_bits)
 
         has_wait = wait_ptr != 0
         has_signal = signal_ptr != 0

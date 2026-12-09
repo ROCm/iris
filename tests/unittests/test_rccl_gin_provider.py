@@ -581,7 +581,7 @@ def _rdma_put_tile_to_peers(
     BACKEND: tl.constexpr,
 ):
     """Program ``peer``: 2D put of this rank's H x W tile for ``peer`` into ``peer``'s
-    ``recv[rank]`` (different pitches on each side), raising the int32 heap flag ``flags[rank]``
+    ``recv[rank]`` (different pitches on each side), raising the int64 heap flag ``flags[rank]``
     on ``peer`` behind it -- the copy-engine ops' completion pattern -- and local counter 0 here
     once the source tile has been read."""
     peer = tl.program_id(0)
@@ -608,10 +608,10 @@ def _wait_flags(flags, rank, max_polls, timed_out):
 
 def test_rdma_put_tile_signal(rdma_ctx):
     """iris.rdma.device put_tile_signal on RCCL's anvil SDMA backend (NCCL_GIN_TYPE=7): the strided
-    tile lands at the destination pitch, the bytes between rows stay untouched, the int32 heap
-    flag it raises (one per source, adjacent, so a 64-bit signal would corrupt its neighbour) is
-    seen only after the data, and once the local counter says the source was read, rewriting the
-    source does not change what the peer receives."""
+    tile lands at the destination pitch, the bytes between rows stay untouched, the int64 heap
+    flag it raises (one per source, adjacent: each gets exactly +1) is seen only after the data,
+    and once the local counter says the source was read, rewriting the source does not change
+    what the peer receives."""
     ctx = rdma_ctx
     if not ctx.rdma.gin_available or ctx.rdma.gin_type_name != "anvil_sdma":
         pytest.skip("needs RCCL's anvil SDMA GIN backend (NCCL_GIN_TYPE=7)")
@@ -624,7 +624,7 @@ def test_rdma_put_tile_signal(rdma_ctx):
         send[peer] = me * 1_000_000 + peer * 100_000 + rows + cols
     recv = ctx.zeros(ws, TILE_H, DST_PITCH, dtype=torch.int32)
     recv.fill_(-1)
-    flags = ctx.zeros(ws, dtype=torch.int32)
+    flags = ctx.zeros(ws, dtype=torch.int64)
     timed_out = torch.zeros(ws, dtype=torch.int32, device=dev)
     dc = ctx.rdma.device_comm(signal_count=1, counter_count=1)
     try:
@@ -638,7 +638,7 @@ def test_rdma_put_tile_signal(rdma_ctx):
         _wait_flags[(ws,)](flags, me, MAX_POLLS, timed_out)
         torch.cuda.synchronize()
         assert not timed_out.any(), f"no completion flag from ranks {timed_out.nonzero().flatten().tolist()}"
-        expect_flags = torch.ones(ws, dtype=torch.int32, device=dev)
+        expect_flags = torch.ones(ws, dtype=torch.int64, device=dev)
         expect_flags[me] = 0
         assert torch.equal(flags, expect_flags), f"flags {flags.tolist()}: each source must add exactly 1 to its own"
         for src in range(ws):

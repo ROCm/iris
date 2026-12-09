@@ -307,7 +307,7 @@ def _ensure_tritonblas_launch_wave_workspace(
         workspace.num_transfers = len(plan.transfers)
         workspace.max_tiles_per_wave = max_tiles_per_wave
     if getattr(workspace, "completion_signals", None) is None or workspace.completion_signals.numel() != world_size:
-        workspace.completion_signals = shmem.zeros((world_size,), dtype=torch.int32)
+        workspace.completion_signals = shmem.zeros((world_size,), dtype=torch.int64)
     return workspace.launch_wave_plan
 
 
@@ -379,7 +379,9 @@ def matmul_all_gather_copy_engine_preamble(
 
     # Allocate one readiness counter per M-batch.
     ws.locks = shmem.zeros((num_batches,), dtype=torch.int32)
-    ws.completion_signals = shmem.zeros((world_size,), dtype=torch.int32)
+    # int64: raised by the copy engine with a 64-bit atomic (xio ATOMIC, RCCL GIN VA signal), which needs
+    # 8-byte-aligned flags. ws.locks stays int32: tritonBLAS's epilogue counts tiles into it.
+    ws.completion_signals = shmem.zeros((world_size,), dtype=torch.int64)
 
     # Store metadata for later use
     ws.selector = selector

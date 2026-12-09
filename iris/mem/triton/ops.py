@@ -1143,6 +1143,7 @@ def put_tile_signal(
         packet_offset_bytes + copy_packet_bytes,  # After SUB_WINDOW_COPY packet
         flag_dst_ptr_val,
         flag_value,
+        translated_flag_ptr.dtype.element_ty.primitive_bitwidth == 64,  # ATOMIC width follows the flag's dtype
     )
 
     pending_wptr = base + offset + command_in_bytes
@@ -1420,6 +1421,7 @@ def wait_then_put_tile_signal(
         packet_offset_bytes + poll_packet_bytes + copy_packet_bytes,
         translated_signal_ptr.to(tl.uint64),
         signal_value,
+        translated_signal_ptr.dtype.element_ty.primitive_bitwidth == 64,  # ATOMIC width follows the flag's dtype
     )
 
     pending_wptr = base + offset + command_in_bytes
@@ -1529,6 +1531,7 @@ def wait_then_put_tile_batch_signal(
         packet_offset_bytes + poll_packet_bytes + transfer_count * copy_packet_bytes,
         translated_signal_ptr.to(tl.uint64),
         signal_value,
+        translated_signal_ptr.dtype.element_ty.primitive_bitwidth == 64,  # ATOMIC width follows the flag's dtype
     )
 
     pending_wptr = base + offset + command_in_bytes

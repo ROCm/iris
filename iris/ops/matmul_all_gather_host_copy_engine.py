@@ -131,7 +131,8 @@ def matmul_all_gather_host_copy_engine_preamble(
     ws.num_waves = launch_wave_plan.num_waves
     ws.m_tiles_per_batch = m_tiles_per_batch
 
-    ws.completion_signals = shmem.zeros((world_size,), dtype=torch.int32)
+    # int64: raised by the copy engine with a 64-bit atomic (xio ATOMIC), which needs 8-byte-aligned flags.
+    ws.completion_signals = shmem.zeros((world_size,), dtype=torch.int64)
 
     return ws
 
@@ -320,6 +321,7 @@ def matmul_all_gather_host_copy_engine(
                 wait_flag=wait_flag_ptr,
                 wait_value=expected_flag_value,
                 signal_flag=signal_ptr_remote,
+                signal_bits=workspace.completion_signals.element_size() * 8,
                 signal_value=1,
                 async_op=True,
                 channel=0,

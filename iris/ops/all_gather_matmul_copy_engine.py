@@ -229,7 +229,9 @@ def all_gather_matmul_copy_engine_preamble(
         ws.aux_buffer = shmem.zeros((M, K), dtype=A_sharded.dtype)
 
     # Allocate per-batch flags
-    ws.locks = shmem.zeros((num_flags,), dtype=torch.int32)
+    # int64: the copy engine raises them with a 64-bit atomic (xio ATOMIC, RCCL GIN VA signal), which needs
+    # 8-byte-aligned flags. The GEMM prologue polls them (tritonBLAS PrologueConfig.wait_buffer).
+    ws.locks = shmem.zeros((num_flags,), dtype=torch.int64)
     ws.wait_expected = shmem.zeros((total_tiles,), dtype=torch.int32)
 
     # Store metadata
@@ -512,7 +514,7 @@ def all_gather_matmul_copy_engine(
 
             for dst_rank in range(world_size):
                 flag_idx = batch_id
-                flag_addr_local = flags_base_addr + flag_idx * 4
+                flag_addr_local = flags_base_addr + flag_idx * workspace.locks.element_size()
                 flag_addr_remote = shmem.heap.translate(flag_addr_local, rank, dst_rank)
 
                 # Source is the local shard, so batches only advance in M.
@@ -537,6 +539,7 @@ def all_gather_matmul_copy_engine(
                     src_stride=stride_am,
                     dst_stride=stride_sa_m,
                     signal_flag=flag_addr_remote,
+                    signal_bits=workspace.locks.element_size() * 8,
                     signal_value=1,
                     async_op=True,
                     channel=0,
