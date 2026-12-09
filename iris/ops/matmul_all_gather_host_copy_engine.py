@@ -22,7 +22,6 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-import time
 
 from .workspace import FusedWorkspace
 
@@ -141,7 +140,6 @@ def matmul_all_gather_host_copy_engine(
     workspace: Optional[FusedWorkspace] = None,
     flag_iteration: int = 0,
     trace: bool = False,
-    verbose: bool = False,
 ) -> FusedWorkspace:
     """
     Fused matrix multiplication and all-gather using host-initiated SDMA with POLL packets.
@@ -216,9 +214,7 @@ def matmul_all_gather_host_copy_engine(
 
     # Warn about bias
     if bias is not None:
-        import warnings
-
-        warnings.warn("Bias is not yet supported in tritonBLAS integration. Consider adding bias manually after GEMM.")
+        shmem.warning("Bias is not yet supported in tritonBLAS integration. Consider adding bias manually after GEMM.")
 
     # Launch tritonBLAS GEMM with SignalView
     persistent_matmul_lt(
@@ -238,19 +234,11 @@ def matmul_all_gather_host_copy_engine(
     # ═══════════════════════════════════════════════════════════════════════
     element_size = output_tensor.element_size()
 
-    if verbose and rank == 0:
-        shmem.info(
-            f"[Rank {rank}] Starting SDMA loop (launch-wave transfers)... "
-            f"num_m_tiles={num_tiles_m}, num_tiles_n={num_tiles_n}, "
-            f"wave_size={launch_wave_plan.wave_size}"
-        )
-        shmem.info(
-            f"[Rank {rank}] Will transfer in {launch_wave_plan.num_waves} waves "
-            f"across {len(launch_wave_plan.transfers)} tiles"
-        )
-
-    sdma_start_time = time.perf_counter()
-    tile_transfer_count = 0
+    shmem.debug(
+        f"matmul_all_gather_host_copy_engine: {len(launch_wave_plan.transfers)} transfers in "
+        f"{launch_wave_plan.num_waves} launch waves (num_tiles_m={num_tiles_m}, num_tiles_n={num_tiles_n}, "
+        f"wave_size={launch_wave_plan.wave_size})"
+    )
 
     # Get block size from workspace selector
     block_size_m = workspace.selector.block_m
@@ -319,15 +307,6 @@ def matmul_all_gather_host_copy_engine(
                 async_op=True,
                 channel=0,
             )
-            tile_transfer_count += len(wave_transfers)
-
-            if verbose and wave_id < 2 and remote_rank == (rank + 1) % world_size:
-                shmem.info(
-                    f"[Rank {rank}→{remote_rank}] Queued wave={wave_id} "
-                    f"transfers={len(wave_transfers)} tiles={launch_wave_plan.wave_tile_counts[wave_id]}"
-                )
-
-    sdma_end_post_time = time.perf_counter()
 
     if not async_op:
         _wait_completion_signals_kernel[(world_size,)](
@@ -336,16 +315,6 @@ def matmul_all_gather_host_copy_engine(
             rank,
             world_size,
         )
-        sdma_end_time = time.perf_counter()
         torch.cuda.synchronize()
-        if verbose and rank == 0:
-            post_ms = (sdma_end_post_time - sdma_start_time) * 1000.0
-            quiet_ms = (sdma_end_time - sdma_end_post_time) * 1000.0
-            total_ms = (sdma_end_time - sdma_start_time) * 1000.0
-            shmem.info(
-                f"[Rank {rank}] SDMA complete. "
-                f"Post: {post_ms:.2f}ms, Wait: {quiet_ms:.2f}ms, Total: {total_ms:.2f}ms, "
-                f"transfers={tile_transfer_count}"
-            )
 
     return workspace

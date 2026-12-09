@@ -228,7 +228,6 @@ def all_gather_matmul_copy_engine(
     num_warps: Optional[int] = None,
     num_stages: Optional[int] = None,
     trace: bool = False,
-    verbose: bool = False,
     device_initiated: bool = False,
 ) -> FusedWorkspace:
     """
@@ -270,7 +269,6 @@ def all_gather_matmul_copy_engine(
     assert K % selector.block_k == 0
     assert K_local % selector.block_k == 0
 
-    num_k_blocks_local = K_local // selector.block_k
     num_m_tiles = M // selector.block_m
     num_tiles_n = (N + selector.block_n - 1) // selector.block_n
 
@@ -282,20 +280,6 @@ def all_gather_matmul_copy_engine(
 
     if bias is not None:
         assert bias.shape[0] == M
-        bias_ptr = bias
-        stride_bias = bias.stride()[0] if bias.dim() > 0 else 1
-        use_bias = True
-    else:
-        bias_ptr = output_tensor
-        stride_bias = 1
-        use_bias = False
-
-    # num_m_tiles, num_tiles_n already calculated above
-    total_tiles = num_m_tiles * num_tiles_n
-
-    # Auto-detect num_sms from device if not specified
-    num_comm_wgs = selector._hardware.NUM_XCD if device_initiated else 0
-    gemm_tiles = total_tiles
 
     # m_tiles_per_batch was already set above before calling preamble
     # Calculate number of batches
@@ -312,28 +296,11 @@ def all_gather_matmul_copy_engine(
     # ======================================================================
     torch.cuda.current_device()  # Initialize CUDA context
 
-    # SDMA queues already connected during iris init
-    if verbose and rank == 0:
-        shmem.info(f"[Rank {rank}] Copy engines connected, launching kernel...")
-        shmem.info(
-            f"Kernel params: num_m_tiles={num_m_tiles}, "
-            f"num_tiles_n={num_tiles_n}, num_k_blocks_local={num_k_blocks_local}, "
-            f"group_size_m={selector.group_m}, m_tiles_per_batch={m_tiles_per_batch}"
-        )
-        shmem.info(
-            f"Pointers: A_sharded=0x{A_sharded.data_ptr():x}, "
-            f"B=0x{B.data_ptr():x}, C=0x{output_tensor.data_ptr():x}, "
-            f"bias_ptr=0x{bias_ptr.data_ptr():x}, "
-            f"staged_a=0x{workspace.aux_buffer.data_ptr():x}, "
-            f"flags=0x{workspace.locks.data_ptr():x} (n={workspace.locks.numel()})"
-        )
+    shmem.debug(
+        f"all_gather_matmul_copy_engine: {num_batches} batches of {m_tiles_per_batch} M-tiles "
+        f"(num_m_tiles={num_m_tiles}, num_tiles_n={num_tiles_n}), device_initiated={device_initiated}"
+    )
 
-    if verbose and rank == 0:
-        shmem.info(
-            f"Launching kernel: gemm_tiles={gemm_tiles}, device_initiated={device_initiated}, sdma_wgs={num_comm_wgs}"
-        )
-
-    tb_block_m = selector.block_m
     prologue_config = PrologueConfig(
         wait_buffer=workspace.locks,
         expected_buffer=workspace.wait_expected,
@@ -343,10 +310,8 @@ def all_gather_matmul_copy_engine(
         block_group_n=num_tiles_n,
     )
 
-    if use_bias:
-        import warnings
-
-        warnings.warn(
+    if bias is not None:
+        shmem.warning(
             "Bias is not yet supported in the persistent tritonBLAS path for all_gather_matmul_copy_engine. "
             "Ignoring bias for this launch."
         )
@@ -354,10 +319,6 @@ def all_gather_matmul_copy_engine(
     # ======================================================================
     # Launch kernel and orchestrate SDMA transfers
     # ======================================================================
-
-    import time
-
-    sdma_start_time = time.perf_counter()
 
     if device_initiated:
         # Device-initiated: keep the known-good split path in production.
@@ -397,11 +358,8 @@ def all_gather_matmul_copy_engine(
         elem_size = A_sharded.element_size()
         staged_a_base_addr = workspace.aux_buffer.data_ptr()
         flags_base_addr = workspace.locks.data_ptr()
-        tile_transfer_count = 0
 
         def post_host_batch(batch_id: int, m_tile_start: int, num_m_tiles_in_batch: int) -> None:
-            nonlocal tile_transfer_count
-
             for dst_rank in range(world_size):
                 flag_idx = batch_id
                 flag_addr_local = flags_base_addr + flag_idx * 4
@@ -433,25 +391,6 @@ def all_gather_matmul_copy_engine(
                     async_op=True,
                     channel=0,
                 )
-                tile_transfer_count += 1
-
-                if verbose and batch_id == 0 and dst_rank == (rank + 1) % world_size:
-                    shmem.info(
-                        f"[Rank {rank}→{dst_rank}] Signaled batch={batch_id} flag_idx={flag_idx} "
-                        f"({num_m_tiles_in_batch} rows × full local K shard)"
-                    )
-
-        if verbose and rank == 0:
-            num_batches_calc = workspace.locks.numel()
-            shmem.info(
-                f"[Rank {rank}] Starting SDMA loop (batched M-tile transfers)... "
-                f"num_tiles_m={num_m_tiles}, num_k_blocks_local={num_k_blocks_local}, "
-                f"m_tiles_per_batch={m_tiles_per_batch}, tb_block_m={tb_block_m}"
-            )
-            shmem.info(f"[Rank {rank}] Will transfer in {num_batches_calc} batches of {m_tiles_per_batch} M-tiles each")
-
-        if verbose and rank == 0:
-            shmem.info(f"[Rank {rank}] Launching GEMM kernel...")
 
         persistent_matmul_lt(
             workspace.aux_buffer,
@@ -469,29 +408,6 @@ def all_gather_matmul_copy_engine(
             num_m_tiles_in_batch = m_tile_end - m_tile_start
             post_host_batch(batch_id, m_tile_start, num_m_tiles_in_batch)
             batch_id += 1
-
-        sdma_end_post_time = time.perf_counter()
-
-        if verbose:
-            # Ensure all SDMA operations complete
-            for dst_rank in range(world_size):
-                shmem.quiet(to_rank=dst_rank, channel=0)
-            sdma_end_time = time.perf_counter()
-
-            post_ms = (sdma_end_post_time - sdma_start_time) * 1000.0
-            quiet_ms = (sdma_end_time - sdma_end_post_time) * 1000.0
-            total_ms = (sdma_end_time - sdma_start_time) * 1000.0
-            shmem.info(
-                f"[Rank {rank}] SDMA complete. "
-                f"Post: {post_ms:.2f}ms, Quiet: {quiet_ms:.2f}ms, Total: {total_ms:.2f}ms, "
-                f"transfers={tile_transfer_count}"
-            )
-            sample_count = min(8, workspace.locks.numel())
-            sample_flags = workspace.locks[:sample_count].cpu().tolist()
-            shmem.info(
-                f"[Rank {rank}] Flag sample after SDMA quiet: "
-                f"expected_inc={world_size}, flags[:{sample_count}]={sample_flags}"
-            )
 
     # ======================================================================
     # Synchronize
