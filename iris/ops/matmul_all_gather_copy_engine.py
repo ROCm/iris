@@ -193,7 +193,6 @@ def _launch_wave_wait_put_kernel_gin(
                             rdma_ctx,
                             0,
                             completion_signals + cur_rank,
-                            1,
                             -1,
                             BACKEND,
                         )

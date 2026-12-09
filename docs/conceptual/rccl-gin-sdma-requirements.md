@@ -39,12 +39,14 @@ const size_t extents[2]     = {height, widthBytes / elem};
 const size_t dstStrides[2]  = {dstPitch / elem, 1};
 const size_t srcStrides[2]  = {srcPitch / elem, 1};
 gin.putTile(team, peer, dstWin, dstOff, dstStrides, srcWin, srcOff, srcStrides, extents, 2, elem,
-            ncclGin_WeakVASignalAdd{heapWin, flagOff, 1},   // or ncclGin_None
+            ncclGin_WeakVASignalInc{heapWin, flagOff},      // or ncclGin_None
             ncclGin_CounterInc{counter},                    // or ncclGin_None
             ncclCoopCta{});
 ```
 
-- **Remote action:** a VA signal that adds to an int32 flag in the Iris heap.
+- **Remote action:** a VA signal that increments an int32 flag in the Iris
+  heap. It is always an increment (`SignalInc`), because that is the only op
+  the anvil backend fuses into the copy's queue reservation.
   The consumers poll int32 flags: tritonBLAS's `PrologueConfig.wait_buffer`
   and `EpilogueConfig.counter_buffer` must be int32. GIN's indexed signals are
   uint64 counters in RCCL's own array, so the GEMM cannot poll them.
@@ -86,6 +88,14 @@ For Iris that serialises the submitter:
   has landed, so nothing overlaps.
 - GEMM + all-gather: the submitter stalls once per wave.
 
+ROCm/rocm-systems#17893 does this for linear `put` on gfx942/gfx950, behind
+`NCCL_GIN_ANVIL_SDMA_FUSED_SIGNAL=1`. `useSdmaFusedSignal` no longer depends
+on OSS7. A `SignalInc` and/or a local counter go out as `COPY_LINEAR` followed
+by `ATOMIC` packets in the copy's reservation (`putSignal`, `putCounter`,
+`putSignalCounter`). Iris needs it, plus the same for tiles. A non-contiguous
+`putTile` still finishes through `emitPutCompletion` and `quiet`, and Iris's
+tiles are non-contiguous. Only a dense tile becomes a `put` and benefits.
+
 Request: when a tile's packets went to SDMA, emit its completion as SDMA
 packets queued behind them, in the same in-order queue, with no `quiet`:
 
@@ -93,14 +103,18 @@ packets queued behind them, in the same in-order queue, with no `quiet`:
 LINEAR_LARGE_SUB_WINDOW ...  →  ATOMIC (remote VA signal)  →  ATOMIC (local counter)
 ```
 
-xio does this today on MI300X: a copy packet and an atomic packet in one
-submission. When the coop threads post the boxes in parallel,
+This is the #17893 sequence with `LINEAR_LARGE_SUB_WINDOW` packets in place
+of `COPY_LINEAR`. When the coop threads post the boxes in parallel,
 `coop.sync()` already orders them before thread 0 posts the completion
-packets.
+packets. #17893 has the same conditions as `put`: the op must be `SignalInc`,
+the device comm needs indexed-signal resources (Iris creates it with
+`signal_count=1` for this reason), and the fused path is all-or-nothing.
 
 ### R2. A 32-bit VA signal add
 
-`signalPeer` adds 64 bits (`ipcFlatAtomicAddSys64` on a `uint64_t*`). Iris's
+`signalPeer` adds 64 bits (`ipcFlatAtomicAddSys64` on a `uint64_t*`), and so
+does the engine `ATOMIC` of the fused path in #17893 (`remoteSig` is a
+`uint64_t*`). Iris's
 flags are adjacent int32s, one per batch or per source. A 64-bit add is
 misaligned on every odd flag, and it adds into the neighbouring flag.
 
@@ -156,7 +170,7 @@ loaded on its own:
 ## Running it
 
 ```bash
-NCCL_GIN_TYPE=7 NCCL_CUMEM_ENABLE=1 RCCL_HOME=/path/to/rccl-with-anvil-sdma \
+NCCL_GIN_TYPE=7 NCCL_CUMEM_ENABLE=1 NCCL_GIN_ANVIL_SDMA_FUSED_SIGNAL=1 RCCL_HOME=/path/to/rccl-with-anvil-sdma \
   python tests/run_tests_distributed.py tests/ops/test_all_gather_matmul_copy_engine.py --num_ranks 2 -v
 ```
 

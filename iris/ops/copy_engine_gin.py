@@ -119,6 +119,8 @@ def gin_copy_engine(shmem) -> GinCopyEngine:
     if engine is None:
         _require_gin_sdma(shmem)
         rdma = shmem.rdma
+        # The ops signal heap flags (VA signals), not indexed ones, but RCCL's anvil backend only fuses a
+        # signal into the copy's SDMA reservation when the indexed-signal resources exist: keep one.
         dc = rdma.device_comm(signal_count=1)
         engine = GinCopyEngine(
             device_comm=dc,

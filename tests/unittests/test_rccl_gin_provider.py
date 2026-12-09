@@ -587,7 +587,7 @@ def _rdma_put_tile_to_peers(
     peer = tl.program_id(0)
     if peer != rank:
         rdma.put_tile_signal(send + peer * H * SP, recv + rank * H * DP, W * 4, H, SP * 4, DP * 4, 4, rank, peer,
-                             heap_bases, rdma_ctx, 0, flags + rank, 1, 0, BACKEND)  # fmt: skip
+                             heap_bases, rdma_ctx, 0, flags + rank, 0, BACKEND)  # fmt: skip
 
 
 @triton.jit

@@ -421,7 +421,7 @@ _put_tile = _extern(
 )
 _put_tile_signal = _extern(
     "iris_gin_put_tile_signal",
-    [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i32],
+    [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i32],
     _i32,
 )
 _read_counter = _extern("iris_gin_read_counter", [_i64, _i32, _i32], _i64)
@@ -521,12 +521,14 @@ def put_tile(
 @triton.jit
 def put_tile_signal(
     comm, context, peer, dst_win, dst_offset, dst_pitch, src_win, src_offset, src_pitch, width, height, elem_size,
-    sig_win, sig_offset, value, counter,
+    sig_win, sig_offset, counter,
 ):  # fmt: skip
-    """``put_tile``, then add ``value`` at ``sig_win+sig_offset`` on ``peer`` (a VA
-    signal: a flag in a registered window) once the whole tile has landed.
+    """``put_tile``, then add 1 at ``sig_win+sig_offset`` on ``peer`` (a VA signal:
+    a flag in a registered window) once the whole tile has landed. Always an
+    increment, the signal op RCCL's anvil SDMA backend can fuse into the copy's
+    queue reservation.
 
-    ``ncclGin::putTile`` with a ``ncclGin_WeakVASignalAdd`` remote action if
+    ``ncclGin::putTile`` with a ``ncclGin_WeakVASignalInc`` remote action if
     this RCCL has it, else the tile's rows with the signal on the last one,
     which on the anvil SDMA backend share one in-order queue per peer."""
     _put_tile_signal(
@@ -544,7 +546,6 @@ def put_tile_signal(
         tl.cast(elem_size, tl.int64),
         tl.cast(sig_win, tl.int64),
         tl.cast(sig_offset, tl.int64),
-        tl.cast(value, tl.int64),
         tl.cast(counter, tl.int32),
     )
 

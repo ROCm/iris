@@ -157,7 +157,6 @@ def _batch_submit_kernel_gin(
                 rdma_ctx,
                 0,
                 flags_ptr + batch_id,
-                1,
                 -1,
                 BACKEND,
             )

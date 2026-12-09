@@ -176,11 +176,10 @@ def put_tile_signal(
     rdma_ctx,
     context,
     signal_ptr,
-    value,
     counter,
     BACKEND: tl.constexpr,
 ):
-    """``put_tile``, then add ``value`` to the heap flag at ``signal_ptr``'s
+    """``put_tile``, then add 1 to the heap flag at ``signal_ptr``'s
     counterpart on ``to_rank`` once the tile has landed there. Unlike
     ``put_signal``'s signal ids, the flag is ordinary heap memory the receiver
     polls with loads; observing it guarantees this tile's data is visible.
@@ -204,7 +203,6 @@ def put_tile_signal(
             elem_size,
             win,
             _offset(signal_ptr, from_rank, heap_bases),
-            value,
             counter,
         )
 

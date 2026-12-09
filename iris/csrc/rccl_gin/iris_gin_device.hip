@@ -246,21 +246,22 @@ __device__ int32_t iris_gin_put_tile(int64_t comm, int32_t context, int32_t peer
   return 0;
 }
 
-// iris_gin_put_tile, then add `value` at (sig_win, sig_off) on `peer` -- a VA
+// iris_gin_put_tile, then add 1 at (sig_win, sig_off) on `peer` -- a VA
 // signal: a flag in a registered window, such as the Iris heap -- once the
-// tile has landed there.
+// tile has landed there. Always an increment (ncclGin_WeakVASignalInc): it is
+// the signal op RCCL's anvil SDMA backend can fuse into the copy's queue
+// reservation (NCCL_GIN_ANVIL_SDMA_FUSED_SIGNAL=1) instead of draining the queue.
 __device__ int32_t iris_gin_put_tile_signal(int64_t comm, int32_t context, int32_t peer, int64_t dst_win,
                                             int64_t dst_off, int64_t dst_pitch, int64_t src_win, int64_t src_off,
                                             int64_t src_pitch, int64_t width, int64_t height, int64_t elem,
-                                            int64_t sig_win, int64_t sig_off, int64_t value, int32_t counter) {
+                                            int64_t sig_win, int64_t sig_off, int32_t counter) {
   ncclDevComm const& dc = as_comm(comm);
   ncclGin gin{dc, context};
   put_tile_counted(gin, ncclTeamWorld(dc), peer, as_win(dst_win), static_cast<size_t>(dst_off),
                    static_cast<size_t>(dst_pitch), as_win(src_win), static_cast<size_t>(src_off),
                    static_cast<size_t>(src_pitch), static_cast<size_t>(width), static_cast<size_t>(height),
                    static_cast<size_t>(elem),
-                   ncclGin_WeakVASignalAdd{as_win(sig_win), static_cast<size_t>(sig_off), static_cast<uint64_t>(value)},
-                   counter);
+                   ncclGin_WeakVASignalInc{as_win(sig_win), static_cast<size_t>(sig_off)}, counter);
   publish_descriptor();
   return 0;
 }
