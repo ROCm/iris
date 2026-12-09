@@ -946,6 +946,144 @@ def atomic_max(
 
 
 @triton.jit
+def put_rects(
+    from_base_ptr,
+    to_base_ptr,
+    from_rank,
+    to_rank,
+    heap_bases,
+    copy_engine_ctx: tl.tensor,
+    transfer_row_offsets,
+    transfer_col_offsets,
+    transfer_width_bytes,
+    transfer_heights,
+    transfer_start,
+    transfer_count,
+    stride_n_bytes,
+    src_pitch: tl.constexpr,
+    dst_pitch: tl.constexpr,
+    MAX_RECTS: tl.constexpr,
+    hint: tl.constexpr = None,
+):
+    """
+    Enqueue ``transfer_count`` 2D SUB_WINDOW_COPY packets in one SDMA submission (one doorbell).
+
+    The no-wait counterpart of wait_then_put_tile_batch(), for producers that submit only once the
+    data is ready (e.g. from a GEMM epilogue). Rectangles are described by the same metadata arrays.
+
+    Args:
+        from_base_ptr: Source base pointer (scalar) in current rank's local memory
+        to_base_ptr: Destination base pointer (scalar) - translated to to_rank's address space
+        from_rank: Current rank ID
+        to_rank: Remote rank ID to write to
+        heap_bases: Array of heap base addresses for all ranks
+        copy_engine_ctx: Copy engine context for SDMA operations
+        transfer_row_offsets, transfer_col_offsets, transfer_width_bytes, transfer_heights: Per-rectangle
+            metadata, indexed by transfer_start + i
+        transfer_start: Index of the first rectangle in the metadata arrays
+        transfer_count: Number of rectangles to enqueue (must be <= MAX_RECTS)
+        stride_n_bytes: Byte stride of one column step in the source/destination buffers
+        src_pitch: Source row stride in bytes
+        dst_pitch: Destination row stride in bytes
+        MAX_RECTS: Compile-time upper bound on transfer_count (loop trip count)
+        hint: Vectorization hint for translated pointers
+    """
+    translated_to_base_ptr = __translate(to_base_ptr, from_rank, to_rank, heap_bases, hint)
+    queue_ptr_u32, read_ptr, write_ptr, doorbell_ptr, cached_write_ptr, committed_write_ptr = _load_queue_ctx(
+        copy_engine_ctx, to_rank
+    )
+    copy_packet_bytes = sdma_utils.sdma_ep.COPY_LINEAR_SUB_WINDOW_COMMAND_BYTES
+    command_in_bytes = transfer_count * copy_packet_bytes
+    base, offset = sdma_utils.acquire_fadd(
+        queue_ptr_u32, read_ptr, write_ptr, doorbell_ptr, cached_write_ptr, committed_write_ptr, command_in_bytes
+    )
+    sdma_utils.place_nop_packet(queue_ptr_u32, base, offset)
+    _place_tile_copies(
+        queue_ptr_u32,
+        base + offset,
+        from_base_ptr.to(tl.uint64),
+        translated_to_base_ptr.to(tl.uint64),
+        transfer_row_offsets,
+        transfer_col_offsets,
+        transfer_width_bytes,
+        transfer_heights,
+        transfer_start,
+        transfer_count,
+        stride_n_bytes,
+        src_pitch,
+        dst_pitch,
+        MAX_RECTS,
+    )
+    sdma_utils.submit(write_ptr, doorbell_ptr, committed_write_ptr, base, base + offset + command_in_bytes)
+
+
+@triton.jit
+def put_signal_rects(
+    from_base_ptr,
+    to_base_ptr,
+    from_rank,
+    to_rank,
+    heap_bases,
+    copy_engine_ctx: tl.tensor,
+    signal_flag_ptr,
+    signal_value,
+    transfer_row_offsets,
+    transfer_col_offsets,
+    transfer_width_bytes,
+    transfer_heights,
+    transfer_start,
+    transfer_count,
+    stride_n_bytes,
+    src_pitch: tl.constexpr,
+    dst_pitch: tl.constexpr,
+    MAX_RECTS: tl.constexpr,
+    hint: tl.constexpr = None,
+):
+    """
+    put_rects() plus one ATOMIC add of ``signal_value`` to ``signal_flag_ptr``'s counterpart on
+    ``to_rank``, in the same submission: the in-order queue raises the flag after every rectangle.
+    The ATOMIC is 64-bit for an int64 flag, 32-bit otherwise.
+    """
+    translated_to_base_ptr = __translate(to_base_ptr, from_rank, to_rank, heap_bases, hint)
+    translated_signal_ptr = __translate(signal_flag_ptr, from_rank, to_rank, heap_bases, hint)
+    queue_ptr_u32, read_ptr, write_ptr, doorbell_ptr, cached_write_ptr, committed_write_ptr = _load_queue_ctx(
+        copy_engine_ctx, to_rank
+    )
+    copy_packet_bytes = sdma_utils.sdma_ep.COPY_LINEAR_SUB_WINDOW_COMMAND_BYTES
+    atomic_packet_bytes = sdma_utils.sdma_ep.ATOMIC_COMMAND_BYTES
+    command_in_bytes = transfer_count * copy_packet_bytes + atomic_packet_bytes
+    base, offset = sdma_utils.acquire_fadd(
+        queue_ptr_u32, read_ptr, write_ptr, doorbell_ptr, cached_write_ptr, committed_write_ptr, command_in_bytes
+    )
+    sdma_utils.place_nop_packet(queue_ptr_u32, base, offset)
+    packet_offset_bytes = base + offset
+    _place_tile_copies(
+        queue_ptr_u32,
+        packet_offset_bytes,
+        from_base_ptr.to(tl.uint64),
+        translated_to_base_ptr.to(tl.uint64),
+        transfer_row_offsets,
+        transfer_col_offsets,
+        transfer_width_bytes,
+        transfer_heights,
+        transfer_start,
+        transfer_count,
+        stride_n_bytes,
+        src_pitch,
+        dst_pitch,
+        MAX_RECTS,
+    )
+    sdma_utils.place_atomic_add_packet(
+        queue_ptr_u32,
+        packet_offset_bytes + transfer_count * copy_packet_bytes,
+        translated_signal_ptr.to(tl.uint64),
+        signal_value,
+        translated_signal_ptr.dtype.element_ty.primitive_bitwidth == 64,  # ATOMIC width follows the flag's dtype
+    )
+    sdma_utils.submit(write_ptr, doorbell_ptr, committed_write_ptr, base, packet_offset_bytes + command_in_bytes)
+
+
+@triton.jit
 def quiet(copy_engine_ctx: tl.tensor, to_rank):
     """
     Wait for all submitted SDMA operations to complete for the specified destination rank.

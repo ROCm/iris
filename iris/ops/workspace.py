@@ -67,6 +67,28 @@ class FusedWorkspace:
     transfer_width_bytes: Optional[torch.Tensor] = None
     transfer_heights: Optional[torch.Tensor] = None
 
+    # Selector/config-based variants (matmul_all_reduce_copy_engine)
+    selector: Optional[object] = None
+    config: Optional[object] = None
+    launch_params: Optional[dict] = None  # Cached constexpr launch metadata derived during preamble
+    selector_fallback: bool = False
+
+    # matmul_all_reduce_copy_engine: push variants
+    a_inbox: Optional[torch.Tensor] = None  # Receiver-side inbox/reduction buffer
+    signal_flags: Optional[torch.Tensor] = None  # (world_size, world_size, m_tiles, k_tiles)
+    barrier_signals: Optional[torch.Tensor] = None  # Small device-side barrier state
+    owner_last_wave: Optional[torch.Tensor] = None
+    transfer_plan_key: Optional[tuple] = None
+    transfers_by_owner_wave: Optional[object] = None
+    wave_tile_counts_host: Optional[object] = None
+    owner_last_wave_host: Optional[object] = None
+    num_transfer_waves: int = 0
+    num_transfer_flags: int = 0
+    batch_tiles_per_xcd: int = 0
+    max_rects_per_owner_wave: int = 0
+    num_transfers: int = 0
+    compact_xcd_schedule: Optional[object] = None
+
     prepared: bool = False
 
     def matches(

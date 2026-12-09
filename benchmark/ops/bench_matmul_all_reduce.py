@@ -5,8 +5,101 @@
 """Benchmark for fused GEMM + all-reduce (iris.ops)."""
 
 import torch
+import torch.distributed as dist
+import tritonblas
 import iris.bench as bench
+from tritonblas.matmul import persistent_matmul_lt
 from iris.ops import FusedConfig, matmul_all_reduce_preamble
+
+
+@bench.register
+@bench.axis("num_ranks", [2, 4, 8])
+@bench.axis("M", [1024, 4096, 16384])
+@bench.axis("N", [3584])
+@bench.axis("K", [8192])
+@bench.axis("dtype", [torch.float16])
+def pytorch_matmul_all_reduce(state, ctx):
+    """PyTorch/RCCL baseline: torch.mm + dist.all_reduce.
+
+    Standard distributed training pattern: local matmul followed by all-reduce.
+    """
+    M, N, K = state["M"], state["N"], state["K"]
+    dtype = state["dtype"]
+    rank = ctx.get_rank()
+    world_size = ctx.get_num_ranks()
+
+    torch.manual_seed(123 + rank)
+    A = ctx.randn((M, K), dtype=dtype)
+    torch.manual_seed(456)
+    B = ctx.randn((K, N), dtype=dtype)
+    C = ctx.zeros((M, N), dtype=dtype)
+
+    state.set_flops(2 * M * N * K)
+
+    # HBM bytes: matmul A + B + C
+    hbm_bytes = (M * K + K * N + M * N) * C.element_size()
+    state.set_bytes(hbm_bytes)
+
+    # XGMI bytes: PyTorch uses ring all-reduce (two-shot)
+    xgmi_bytes = 2 * (world_size - 1) * M * N * C.element_size() // world_size
+    state.add_counter("xgmi_bytes", xgmi_bytes)
+
+    state.exec(
+        lambda: (
+            torch.mm(A, B, out=C),
+            dist.all_reduce(C, op=dist.ReduceOp.SUM),
+        ),
+    )
+
+
+@bench.register
+@bench.axis("num_ranks", [2, 4, 8])
+@bench.axis("M", [1024, 4096, 16384])
+@bench.axis("N", [3584])
+@bench.axis("K", [8192])
+@bench.axis("dtype", [torch.float16])
+def tritonblas_rccl_matmul_all_reduce(state, ctx):
+    """TritonBLAS + RCCL baseline: tritonblas.matmul + dist.all_reduce.
+
+    Optimized matmul with standard RCCL all-reduce.
+    """
+    M, N, K = state["M"], state["N"], state["K"]
+    dtype = state["dtype"]
+    rank = ctx.get_rank()
+    world_size = ctx.get_num_ranks()
+
+    torch.manual_seed(123 + rank)
+    A = ctx.randn((M, K), dtype=dtype)
+    torch.manual_seed(456)
+    B = ctx.randn((K, N), dtype=dtype)
+    C = ctx.zeros((M, N), dtype=dtype)
+
+    selector = tritonblas.OrigamiMatmulSelector(
+        M,
+        N,
+        K,
+        A.dtype,
+        B.dtype,
+        C.dtype,
+        A.device,
+    )
+
+    state.set_flops(2 * M * N * K)
+
+    # HBM bytes: matmul A + B + C
+    hbm_bytes = (M * K + K * N + M * N) * C.element_size()
+    state.set_bytes(hbm_bytes)
+
+    # XGMI bytes: RCCL uses ring all-reduce (two-shot)
+    xgmi_bytes = 2 * (world_size - 1) * M * N * C.element_size() // world_size
+    state.add_counter("xgmi_bytes", xgmi_bytes)
+
+    state.exec(
+        lambda: (
+            persistent_matmul_lt(A, B, C, selector, config=None, work_stealing=False),
+            dist.all_reduce(C, op=dist.ReduceOp.SUM),
+        ),
+    )
 
 
 @bench.register

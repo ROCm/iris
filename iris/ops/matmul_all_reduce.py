@@ -22,6 +22,18 @@ import iris
 from iris.host.tracing.kernel_artifacts import iris_launch
 
 
+# Variants only matmul_all_reduce_copy_engine implements; this kernel would leave C unreduced for them.
+_COPY_ENGINE_ONLY_VARIANTS = ("two_shot_row_major", "two_shot_gpu_init", "two_shot_gpu_init_row_major")
+
+
+def _require_load_store_variant(config) -> None:
+    if config.all_reduce_variant in _COPY_ENGINE_ONLY_VARIANTS:
+        raise ValueError(
+            f"all_reduce_variant={config.all_reduce_variant!r} is implemented by matmul_all_reduce_copy_engine, "
+            "not matmul_all_reduce"
+        )
+
+
 @triton.jit()
 def _fused_matmul_all_reduce_kernel(
     A,
@@ -176,6 +188,7 @@ def matmul_all_reduce_preamble(
 
     # Validate config
     config.validate(world_size=world_size)
+    _require_load_store_variant(config)
 
     if workspace is None:
         workspace = FusedWorkspace()
@@ -253,6 +266,7 @@ def matmul_all_reduce(
     """
     if config is None:
         config = FusedConfig()
+    _require_load_store_variant(config)
     require_cu_engine(config, "matmul_all_reduce")
 
     # Extract dimensions
