@@ -9,12 +9,9 @@ The operation gathers A from all ranks and computes C = A_gathered @ B.
 Covers both the baseline pull kernel and the HBM-buffered kernel.
 """
 
-import gc
 import pytest
 import torch
 import torch.distributed as dist
-from tritonblas.config import matmul_preamble
-from tritonblas.matmul import _make_matmul_selector, matmul_lt
 
 import iris
 from iris.ops.all_gather_matmul_hbm_buffer import (
@@ -26,15 +23,8 @@ from iris.ops.all_gather_matmul_hbm_buffer import (
 from iris.ops.config import FusedConfig
 
 
-HEAP_SIZE = 1 << 33  # 8 GB
-
-SHAPES = [
-    (128, 32, 64),
-    (256, 64, 128),
-]
-
-
-def _make_inputs(rank, world_size, M, K_local, N, dtype):
+def _make_reference(rank, world_size, M, K_local, N, dtype):
+    """Build a torch reference output for all_gather + matmul."""
     device = f"cuda:{rank}"
     K = K_local * world_size
 
@@ -44,51 +34,12 @@ def _make_inputs(rank, world_size, M, K_local, N, dtype):
     torch.manual_seed(123)
     B = torch.randn(K, N, dtype=dtype, device=device)
 
-    return A_sharded, B
-
-
-def _make_full_reference(A_sharded, B, world_size):
-    """Build a full torch reference output for small all_gather + matmul cases."""
-    A_gathered_list = [torch.empty_like(A_sharded) for _ in range(world_size)]
+    A_gathered_list = [torch.zeros(M, K_local, dtype=dtype, device=device) for _ in range(world_size)]
     dist.all_gather(A_gathered_list, A_sharded)
     A_gathered_ref = torch.cat(A_gathered_list, dim=1)
     ref_output = torch.matmul(A_gathered_ref, B)
     torch.cuda.synchronize()
-    return ref_output
-
-
-def _make_reference(rank, world_size, M, K_local, N, dtype):
-    """Build inputs and the dense all-gather + matmul reference output."""
-    A_sharded, B = _make_inputs(rank, world_size, M, K_local, N, dtype)
-    return A_sharded, B, _make_full_reference(A_sharded, B, world_size)
-
-
-def _assert_output_matches_reference(output, A_sharded, B, rank, world_size, atol, rtol, context, bias=None):
-    """Compare with torch: all-gather A along K, then A_gathered @ B (+ bias per row)."""
-    ref_output = _make_full_reference(A_sharded, B, world_size)
-    if bias is not None:
-        ref_output = ref_output + bias[:, None]
-
-    max_diff = (output - ref_output).abs().max().item()
-    assert torch.allclose(output, ref_output, atol=atol, rtol=rtol), (
-        f"Rank {rank}: Max diff {max_diff}, expected < {atol} ({context})"
-    )
-
-
-def _hbm_buffer_test_config(M: int, K_local: int, N: int) -> FusedConfig | None:
-    if M <= 256 or K_local <= 64 or N <= 128:
-        return FusedConfig(block_size_m=64, block_size_n=64, block_size_k=32)
-    return None
-
-
-def _hbm_buffer_k_per_flag(K: int, config: FusedConfig | None) -> int:
-    """Largest k_per_flag (<= 8, power of two) that divides the number of K-blocks."""
-    block_k = (config or FusedConfig()).block_size_k
-    num_k_blocks = K // block_k
-    k_per_flag = 1
-    while k_per_flag * 2 <= 8 and num_k_blocks % (k_per_flag * 2) == 0:
-        k_per_flag *= 2
-    return k_per_flag
+    return A_sharded, B, ref_output
 
 
 @pytest.mark.parametrize(
@@ -100,14 +51,18 @@ def _hbm_buffer_k_per_flag(K: int, config: FusedConfig | None) -> int:
 )
 @pytest.mark.parametrize(
     "M,K_local,N",
-    SHAPES,
+    [
+        (128, 32, 64),
+        (256, 64, 128),
+    ],
 )
 def test_all_gather_matmul_baseline(dtype, atol, rtol, M, K_local, N):
     """Test baseline all_gather_matmul against torch all_gather + matmul."""
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
 
-    ctx = iris.iris(HEAP_SIZE)
+    heap_size = 2**33
+    ctx = iris.iris(heap_size)
     rank = ctx.get_rank()
     world_size = ctx.get_num_ranks()
 
@@ -117,7 +72,8 @@ def test_all_gather_matmul_baseline(dtype, atol, rtol, M, K_local, N):
     if M < min_block_size or K_local < min_block_size or N < min_block_size:
         pytest.skip(f"Problem too small for min block size {min_block_size}")
 
-    A_sharded, B = _make_inputs(rank, world_size, M, K_local, N, dtype)
+    A_sharded, B, ref_output = _make_reference(rank, world_size, M, K_local, N, dtype)
+    device = f"cuda:{rank}"
 
     A_sharded_shmem = ctx.zeros((M, K_local), dtype=dtype)
     A_sharded_shmem.copy_(A_sharded)
@@ -142,90 +98,26 @@ def test_all_gather_matmul_baseline(dtype, atol, rtol, M, K_local, N):
     torch.cuda.synchronize()
     ctx.barrier()
 
-    _assert_output_matches_reference(
-        output,
-        A_sharded,
-        B,
-        rank,
-        world_size,
-        atol,
-        rtol,
-        "all_gather_matmul_baseline",
+    max_diff = (output - ref_output).abs().max().item()
+    assert torch.allclose(output, ref_output, atol=atol, rtol=rtol), (
+        f"Rank {rank}: Max diff {max_diff}, expected < {atol}"
     )
-
-    # Clean up to prevent OOM in subsequent tests
-    del A_sharded, B, A_sharded_shmem, B_shmem, output
-    gc.collect()
 
 
 @pytest.mark.parametrize(
     "dtype, atol, rtol",
     [
         (torch.float16, 1e-2, 1e-2),
+        (torch.bfloat16, 1e-2, 1e-2),
     ],
 )
 @pytest.mark.parametrize(
     "M,K_local,N",
-    SHAPES,
-)
-def test_tritonblas_rccl_all_gather_matmul(dtype, atol, rtol, M, K_local, N):
-    """Test RCCL all_gather + tritonBLAS matmul against torch reference."""
-    if not dist.is_initialized():
-        pytest.skip("torch.distributed not initialized")
-
-    ctx = iris.iris(HEAP_SIZE)
-    rank = ctx.get_rank()
-    world_size = ctx.get_num_ranks()
-    device = torch.device(f"cuda:{rank}")
-
-    K = K_local * world_size
-    A_sharded, B = _make_inputs(rank, world_size, M, K_local, N, dtype)
-
-    A_gathered_parts = [torch.empty((M, K_local), dtype=dtype, device=device) for _ in range(world_size)]
-    output = ctx.zeros((M, N), dtype=dtype)
-    selector = _make_matmul_selector(
-        M,
-        N,
-        K,
-        A_sharded.dtype,
-        B.dtype,
-        output.dtype,
-        device,
-        streamk=False,
-    )
-    config = matmul_preamble(selector)
-
-    dist.all_gather(A_gathered_parts, A_sharded)
-    A_gathered = torch.cat(A_gathered_parts, dim=1)
-    matmul_lt(A_gathered, B, output, selector, config)
-
-    torch.cuda.synchronize()
-
-    _assert_output_matches_reference(
-        output,
-        A_sharded,
-        B,
-        rank,
-        world_size,
-        atol,
-        rtol,
-        f"tritonblas+rccl, M={M}, K_local={K_local}, N={N}",
-    )
-
-    # Clean up to prevent OOM in subsequent tests
-    del A_sharded, B, output, A_gathered_parts, A_gathered
-    gc.collect()
-
-
-@pytest.mark.parametrize(
-    "dtype, atol, rtol",
     [
-        (torch.float16, 1e-2, 1e-2),
+        (128, 32, 64),
+        (256, 64, 128),
+        (512, 64, 128),
     ],
-)
-@pytest.mark.parametrize(
-    "M,K_local,N",
-    SHAPES,
 )
 @pytest.mark.parametrize(
     "staged_a_layout",
@@ -239,13 +131,14 @@ def test_all_gather_matmul_hbm_buffer(dtype, atol, rtol, M, K_local, N, staged_a
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
 
-    ctx = iris.iris(HEAP_SIZE)
+    heap_size = 2**33
+    ctx = iris.iris(heap_size)
     rank = ctx.get_rank()
     world_size = ctx.get_num_ranks()
 
     K = K_local * world_size
 
-    A_sharded, B = _make_inputs(rank, world_size, M, K_local, N, dtype)
+    A_sharded, B, ref_output = _make_reference(rank, world_size, M, K_local, N, dtype)
 
     A_sharded_shmem = ctx.zeros((M, K_local), dtype=dtype)
     A_sharded_shmem.copy_(A_sharded)
@@ -255,8 +148,13 @@ def test_all_gather_matmul_hbm_buffer(dtype, atol, rtol, M, K_local, N, staged_a
 
     ctx.barrier()
 
-    config = _hbm_buffer_test_config(M, K_local, N)
-    k_per_flag = _hbm_buffer_k_per_flag(K, config)
+    config = FusedConfig(block_size_m=64, block_size_n=64, block_size_k=32)
+
+    # k_per_flag must divide num_k_blocks = K // block_size_k; use 1 for small shapes
+    num_k_blocks = K // config.block_size_k
+    k_per_flag = 1
+    while k_per_flag * 2 <= 8 and num_k_blocks % (k_per_flag * 2) == 0:
+        k_per_flag *= 2
 
     workspace = all_gather_matmul_hbm_buffer_preamble(
         ctx, A_sharded_shmem, B_shmem, config=config, staged_a_layout=staged_a_layout, k_per_flag=k_per_flag
@@ -277,48 +175,44 @@ def test_all_gather_matmul_hbm_buffer(dtype, atol, rtol, M, K_local, N, staged_a
     torch.cuda.synchronize()
     ctx.barrier()
 
-    _assert_output_matches_reference(
-        output,
-        A_sharded,
-        B,
-        rank,
-        world_size,
-        atol,
-        rtol,
-        f"staged_a_layout={staged_a_layout}, M={M}, K_local={K_local}, N={N}",
+    max_diff = (output - ref_output).abs().max().item()
+    assert torch.allclose(output, ref_output, atol=atol, rtol=rtol), (
+        f"Rank {rank}: Max diff {max_diff}, expected < {atol} "
+        f"(staged_a_layout={staged_a_layout}, M={M}, K_local={K_local}, N={N})"
     )
-
-    # Clean up to prevent OOM in subsequent tests
-    del A_sharded, B, A_sharded_shmem, B_shmem, output, workspace
-    gc.collect()
 
 
 @pytest.mark.parametrize(
     "dtype, atol, rtol",
     [
         (torch.float16, 1e-2, 1e-2),
+        (torch.bfloat16, 1e-2, 1e-2),
     ],
 )
 @pytest.mark.parametrize(
     "M,K_local,N",
-    SHAPES,
+    [
+        (128, 32, 64),
+    ],
 )
 def test_all_gather_matmul_hbm_buffer_with_bias(dtype, atol, rtol, M, K_local, N):
     """Test all_gather_matmul_hbm_buffer with a bias vector."""
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
 
-    ctx = iris.iris(HEAP_SIZE)
+    heap_size = 2**33
+    ctx = iris.iris(heap_size)
     rank = ctx.get_rank()
     world_size = ctx.get_num_ranks()
 
     K = K_local * world_size
 
-    A_sharded, B = _make_inputs(rank, world_size, M, K_local, N, dtype)
+    A_sharded, B, ref_output_no_bias = _make_reference(rank, world_size, M, K_local, N, dtype)
     device = f"cuda:{rank}"
 
     torch.manual_seed(77)
     bias = torch.randn(M, dtype=dtype, device=device)
+    ref_output = ref_output_no_bias + bias[:, None]
 
     A_sharded_shmem = ctx.zeros((M, K_local), dtype=dtype)
     A_sharded_shmem.copy_(A_sharded)
@@ -330,7 +224,13 @@ def test_all_gather_matmul_hbm_buffer_with_bias(dtype, atol, rtol, M, K_local, N
 
     ctx.barrier()
 
-    config = _hbm_buffer_test_config(M, K_local, N)
+    config = FusedConfig(block_size_m=64, block_size_n=64, block_size_k=32)
+
+    # k_per_flag must divide num_k_blocks = K // block_size_k; use 1 for small shapes
+    num_k_blocks = K // config.block_size_k
+    k_per_flag = 1
+    while k_per_flag * 2 <= 8 and num_k_blocks % (k_per_flag * 2) == 0:
+        k_per_flag *= 2
 
     all_gather_matmul_hbm_buffer(
         ctx,
@@ -339,28 +239,17 @@ def test_all_gather_matmul_hbm_buffer_with_bias(dtype, atol, rtol, M, K_local, N
         B_shmem,
         bias=bias_shmem,
         config=config,
-        k_per_flag=_hbm_buffer_k_per_flag(K, config),
+        k_per_flag=k_per_flag,
         trace=False,
     )
 
     torch.cuda.synchronize()
     ctx.barrier()
 
-    _assert_output_matches_reference(
-        output,
-        A_sharded,
-        B,
-        rank,
-        world_size,
-        atol,
-        rtol,
-        "with bias",
-        bias=bias,
+    max_diff = (output - ref_output).abs().max().item()
+    assert torch.allclose(output, ref_output, atol=atol, rtol=rtol), (
+        f"Rank {rank}: Max diff {max_diff}, expected < {atol} (with bias)"
     )
-
-    # Clean up to prevent OOM in subsequent tests
-    del A_sharded, B, bias, A_sharded_shmem, B_shmem, bias_shmem, output
-    gc.collect()
 
 
 def test_all_gather_matmul_hbm_buffer_auto_workspace():
@@ -368,7 +257,8 @@ def test_all_gather_matmul_hbm_buffer_auto_workspace():
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
 
-    ctx = iris.iris(HEAP_SIZE)
+    heap_size = 2**33
+    ctx = iris.iris(heap_size)
     rank = ctx.get_rank()
     world_size = ctx.get_num_ranks()
 
@@ -420,7 +310,8 @@ def test_all_gather_matmul_hbm_buffer_workspace_reuse():
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
 
-    ctx = iris.iris(HEAP_SIZE)
+    heap_size = 2**33
+    ctx = iris.iris(heap_size)
     rank = ctx.get_rank()
     world_size = ctx.get_num_ranks()
 
@@ -477,7 +368,8 @@ def test_all_gather_matmul_hbm_buffer_trace():
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
 
-    ctx = iris.iris(HEAP_SIZE)
+    heap_size = 2**33
+    ctx = iris.iris(heap_size)
     rank = ctx.get_rank()
     world_size = ctx.get_num_ranks()
 
