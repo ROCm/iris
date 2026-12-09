@@ -14,153 +14,29 @@ import torch
 import torch.distributed as dist
 import tritonblas
 import iris
-import os
 
 
-@pytest.fixture(autouse=True)
-def cleanup_gpu_memory():
-    """Release Python references to the symmetric heap between parametrized tests.
+HEAP_SIZE = 1 << 33  # 8 GB
 
-    Do not call torch.cuda.empty_cache() here: with it, each test's heap stayed allocated until the
-    process exited (the free GPU memory dropped by the heap size per test, and later tests ran out
-    of memory); without it the heap segment is reused by the next test.
-    """
-    gc.collect()
-    torch.cuda.synchronize()
-    yield
-    gc.collect()
-    torch.cuda.synchronize()
-
-
-def _param_shapes():
-    if "IRIS_TEST_M" in os.environ:
-        return [
-            (
-                int(os.environ["IRIS_TEST_M"]),
-                int(os.environ["IRIS_TEST_N"]),
-                int(os.environ["IRIS_TEST_K"]),
-            )
-        ]
-    return [
-        (64, 64, 32),
-        (512, 256, 512),
-        (1024, 2048, 1024),
-    ]
-
-
-def _heap_size() -> int:
-    return int(os.environ.get("IRIS_TEST_HEAP_SIZE", 1 << 33))
-
-
-def _full_validation_threshold_bytes() -> int:
-    return int(os.environ.get("IRIS_TEST_FULL_VALIDATION_THRESHOLD_BYTES", 2 << 30))
-
-
-def _should_stream_validation(rows_per_rank: int, n: int, dtype: torch.dtype) -> bool:
-    element_size = torch.tensor([], dtype=dtype).element_size()
-    local_ref_bytes = rows_per_rank * n * element_size
-    return local_ref_bytes > _full_validation_threshold_bytes()
-
-
-def _validation_rows_per_chunk(rows_per_rank: int, n: int, dtype: torch.dtype) -> int:
-    if "IRIS_TEST_VALIDATION_ROWS_PER_CHUNK" in os.environ:
-        return max(1, min(rows_per_rank, int(os.environ["IRIS_TEST_VALIDATION_ROWS_PER_CHUNK"])))
-    element_size = torch.tensor([], dtype=dtype).element_size()
-    target_bytes = 2 << 30
-    rows_per_chunk = max(1, target_bytes // max(1, n * element_size))
-    return max(1, min(rows_per_rank, rows_per_chunk))
-
-
-def _validation_cols_per_chunk(rows_per_chunk: int, n: int, dtype: torch.dtype) -> int:
-    if "IRIS_TEST_VALIDATION_COLS_PER_CHUNK" in os.environ:
-        return max(1, min(n, int(os.environ["IRIS_TEST_VALIDATION_COLS_PER_CHUNK"])))
-    element_size = torch.tensor([], dtype=dtype).element_size()
-    target_bytes = 128 << 20
-    cols_per_chunk = max(1, target_bytes // max(1, rows_per_chunk * element_size * 4))
-    return max(1, min(n, cols_per_chunk))
-
-
-def _assert_close_chunked(output_chunk, ref_chunk, atol, rtol, src_rank, row_start):
-    cols_per_chunk = _validation_cols_per_chunk(output_chunk.shape[0], output_chunk.shape[1], output_chunk.dtype)
-
-    for col_start in range(0, output_chunk.shape[1], cols_per_chunk):
-        col_end = min(col_start + cols_per_chunk, output_chunk.shape[1])
-        output_slice = output_chunk[:, col_start:col_end]
-        ref_slice = ref_chunk[:, col_start:col_end]
-        abs_diff = torch.abs(output_slice - ref_slice)
-        tolerance = atol + rtol * torch.abs(ref_slice)
-        mismatch = abs_diff > tolerance
-
-        if torch.any(mismatch):
-            mismatch_idx = torch.nonzero(mismatch, as_tuple=False)[0]
-            local_row = int(mismatch_idx[0].item())
-            local_col = int(mismatch_idx[1].item())
-            global_row = row_start + local_row
-            global_col = col_start + local_col
-            max_diff = torch.max(abs_diff).item()
-            output_val = output_slice[local_row, local_col].item()
-            ref_val = ref_slice[local_row, local_col].item()
-            pytest.fail(
-                f"Mismatch in gathered rows from src_rank={src_rank} at row={global_row}, col={global_col}: "
-                f"output={output_val}, ref={ref_val}, max_diff={max_diff}, expected within atol={atol}, rtol={rtol}\n"
-                f"Rank validation failed for shmem.ops.matmul_all_gather"
-            )
-
-
-def _assert_gathered_rows_match_dense(output, local_ref, rank, world_size, atol, rtol):
-    recv_chunk = None
-    rows_per_rank = local_ref.shape[0]
-
-    for src_rank in range(world_size):
-        if rank == src_rank:
-            ref_chunk = local_ref
-        else:
-            if recv_chunk is None:
-                recv_chunk = torch.empty_like(local_ref)
-            ref_chunk = recv_chunk
-
-        dist.broadcast(ref_chunk, src=src_rank)
-        row_start = src_rank * rows_per_rank
-        row_end = row_start + rows_per_rank
-        output_chunk = output[row_start:row_end]
-
-        if not torch.allclose(output_chunk, ref_chunk, atol=atol, rtol=rtol):
-            max_diff = torch.max(torch.abs(output_chunk - ref_chunk)).item()
-            pytest.fail(
-                f"Max difference in gathered rows from src_rank={src_rank}: {max_diff}, expected < {atol}\n"
-                f"Rank {rank}: shmem.ops.matmul_all_gather output doesn't match reference"
-            )
-
-
-def _assert_gathered_rows_match_streamed(output, A_local, B, rank, world_size, atol, rtol):
-    rows_per_rank = A_local.shape[0]
-    rows_per_chunk = _validation_rows_per_chunk(rows_per_rank, output.shape[1], output.dtype)
-
-    for src_rank in range(world_size):
-        for local_row_start in range(0, rows_per_rank, rows_per_chunk):
-            local_row_end = min(local_row_start + rows_per_chunk, rows_per_rank)
-            chunk_rows = local_row_end - local_row_start
-
-            if rank == src_rank:
-                ref_chunk = torch.matmul(A_local[local_row_start:local_row_end], B)
-            else:
-                ref_chunk = torch.empty((chunk_rows, output.shape[1]), dtype=output.dtype, device=output.device)
-
-            dist.broadcast(ref_chunk, src=src_rank)
-            global_row_start = src_rank * rows_per_rank + local_row_start
-            global_row_end = global_row_start + chunk_rows
-            output_chunk = output[global_row_start:global_row_end]
-            _assert_close_chunked(output_chunk, ref_chunk, atol, rtol, src_rank, global_row_start)
+SHAPES = [
+    (64, 64, 32),
+    (512, 256, 512),
+    (1024, 2048, 1024),
+]
 
 
 def _assert_gathered_rows_match(output, A_local, B, rank, world_size, atol, rtol):
-    if _should_stream_validation(A_local.shape[0], output.shape[1], output.dtype):
-        _assert_gathered_rows_match_streamed(output, A_local, B, rank, world_size, atol, rtol)
-        return
-
+    """Compare the gathered output with every rank's local A_local @ B, all-gathered along M."""
     local_ref = torch.matmul(A_local, B)
+    ref_list = [torch.empty_like(local_ref) for _ in range(world_size)]
+    dist.all_gather(ref_list, local_ref)
+    ref = torch.cat(ref_list, dim=0)
     torch.cuda.synchronize()
-    _assert_gathered_rows_match_dense(output, local_ref, rank, world_size, atol, rtol)
+
+    max_diff = torch.abs(output - ref).max().item()
+    assert torch.allclose(output, ref, atol=atol, rtol=rtol), (
+        f"Max difference: {max_diff}, expected < {atol}\nRank {rank}: gathered matmul output doesn't match reference"
+    )
 
 
 @pytest.mark.parametrize(
@@ -171,17 +47,13 @@ def _assert_gathered_rows_match(output, A_local, B, rank, world_size, atol, rtol
         (torch.bfloat16, 0.5, 0.01),
     ],
 )
-@pytest.mark.parametrize(
-    "M, N, K",
-    _param_shapes(),
-)
+@pytest.mark.parametrize("M, N, K", SHAPES)
 def test_matmul_all_gather(dtype, atol, rtol, M, N, K):
     """Test matmul_all_gather using shmem.ops API with proper config."""
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
 
-    heap_size = _heap_size()
-    shmem = iris.iris(heap_size)
+    shmem = iris.iris(HEAP_SIZE)
     rank = shmem.get_rank()
     world_size = shmem.get_num_ranks()
 
@@ -244,12 +116,7 @@ def test_matmul_all_gather(dtype, atol, rtol, M, N, K):
         print(f"✓ matmul_all_gather test passed: {dtype}, M={M}, N={N}, K={K}")
 
     shmem.barrier()
-    del output
-    del B
-    del A_local
-    del shmem
-    import gc
-
+    del output, B, A_local, shmem
     gc.collect()
 
 
@@ -260,17 +127,13 @@ def test_matmul_all_gather(dtype, atol, rtol, M, N, K):
         (torch.bfloat16, 0.5, 0.01),
     ],
 )
-@pytest.mark.parametrize(
-    "M, N, K",
-    _param_shapes(),
-)
+@pytest.mark.parametrize("M, N, K", SHAPES)
 def test_tritonblas_rccl_matmul_all_gather(dtype, atol, rtol, M, N, K):
     """Test tritonBLAS matmul + RCCL all_gather against a dense local reference."""
     if not dist.is_initialized():
         pytest.skip("torch.distributed not initialized")
 
-    heap_size = _heap_size()
-    shmem = iris.iris(heap_size)
+    shmem = iris.iris(HEAP_SIZE)
     rank = shmem.get_rank()
     world_size = shmem.get_num_ranks()
 
@@ -311,3 +174,7 @@ def test_tritonblas_rccl_matmul_all_gather(dtype, atol, rtol, M, N, K):
     shmem.barrier()
 
     _assert_gathered_rows_match(output, A_local, B, rank, world_size, atol, rtol)
+
+    shmem.barrier()
+    del output, C_local, B, A_local, shmem
+    gc.collect()
