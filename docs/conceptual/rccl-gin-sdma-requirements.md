@@ -104,7 +104,10 @@ LINEAR_LARGE_SUB_WINDOW ...  →  ATOMIC (remote VA signal)  →  ATOMIC (local 
 ```
 
 This is the #17893 sequence with `LINEAR_LARGE_SUB_WINDOW` packets in place
-of `COPY_LINEAR`. When the coop threads post the boxes in parallel,
+of `COPY_LINEAR`. It is implemented on rocm-systems branch
+`users/dsidler/gin-tile-fused-completion` (the tile API with #17893 merged).
+There, thread 0 posts `sdma_anvil::signalCounter` / `signal` on the tile's
+queue after the boxes. RCCL's anvil template tests cover it. When the coop threads post the boxes in parallel,
 `coop.sync()` already orders them before thread 0 posts the completion
 packets. #17893 has the same conditions as `put`: the op must be `SignalInc`,
 the device comm needs indexed-signal resources (Iris creates it with
