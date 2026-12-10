@@ -161,6 +161,30 @@ __device__ void put_tile_counted(G const& gin, ncclTeam team, int peer, ncclWind
   }
 }
 
+// Whether this RCCL's ncclGin has putTileLanes: a wave-level batch in which every lane of an ncclCoopLanes puts
+// its own tile, submitted at once (anvil SDMA: one queue reservation and one doorbell for all lanes).
+template <typename G, typename = void>
+struct HasPutTileLanes : std::false_type {};
+template <typename G>
+struct HasPutTileLanes<G, std::void_t<decltype(std::declval<G const&>().putTileLanes(
+                              std::declval<ncclCoopLanes>(), std::declval<ncclTeam>(), int{}, ncclWindow_t{}, size_t{},
+                              std::declval<size_t const*>(), ncclWindow_t{}, size_t{}, std::declval<size_t const*>(),
+                              std::declval<size_t const*>(), int{}, size_t{}, ncclGin_None{}, ncclGin_None{}))>>
+    : std::true_type {};
+
+// One lane's tile of a putTileLanes batch, with the batch's remote and local actions.
+template <typename G, typename Remote, typename Local>
+__device__ void put_tile_lane(G const& gin, ncclCoopLanes lanes, ncclTeam team, int peer, ncclWindow_t dst_win,
+                              size_t dst_off, size_t dst_pitch, ncclWindow_t src_win, size_t src_off,
+                              size_t src_pitch, size_t width, size_t height, size_t elem, Remote remote,
+                              Local local) {
+  const size_t extents[2] = {height, width / elem};
+  const size_t dst_strides[2] = {dst_pitch / elem, 1};
+  const size_t src_strides[2] = {src_pitch / elem, 1};
+  gin.putTileLanes(lanes, team, peer, dst_win, dst_off, dst_strides, src_win, src_off, src_strides, extents, 2, elem,
+                   remote, local);
+}
+
 }  // namespace
 
 extern "C" {
@@ -262,6 +286,79 @@ __device__ int32_t iris_gin_put_tile_signal(int64_t comm, int32_t context, int32
                    static_cast<size_t>(src_pitch), static_cast<size_t>(width), static_cast<size_t>(height),
                    static_cast<size_t>(elem),
                    ncclGin_WeakVASignalInc{as_win(sig_win), static_cast<size_t>(sig_off)}, counter);
+  publish_descriptor();
+  return 0;
+}
+
+// Rectangles start .. start+count-1 of a transfer plan, from (src_win, src_off) here to (dst_win, dst_off) on
+// world rank `peer`: rectangle i has rows[i] x cols[i] origin (byte offset rows[i]*src_pitch + cols[i]*stride_n,
+// the same on both sides), widths[i] bytes per row and heights[i] rows; rows are src_pitch / dst_pitch bytes
+// apart and `elem` divides every width and both pitches. If has_signal, add 1 at (sig_win, sig_off) on `peer`
+// once every rectangle has landed; if counter >= 0, increment local counter `counter` once every rectangle's
+// source has been read. The int32 metadata arrays are passed as addresses. Program-wide, like every function
+// here: call it with the same arguments from every thread of the program.
+//
+// With ncclGin::putTileLanes the first wave posts the rectangles, lane i taking rectangle start+i, 64 at a
+// time: one batch, and on anvil SDMA one queue reservation and one doorbell, per 64 rectangles, the actions on
+// the last batch. Without it, one putTile per rectangle.
+__device__ int32_t iris_gin_put_rects(int64_t comm, int32_t context, int32_t peer, int64_t dst_win, int64_t dst_off,
+                                      int64_t src_win, int64_t src_off, int64_t rows, int64_t cols, int64_t widths,
+                                      int64_t heights, int64_t start, int64_t count, int64_t stride_n,
+                                      int64_t src_pitch, int64_t dst_pitch, int64_t elem, int32_t has_signal,
+                                      int64_t sig_win, int64_t sig_off, int32_t counter) {
+  ncclDevComm const& dc = as_comm(comm);
+  ncclGin gin{dc, context};
+  const ncclTeam team = ncclTeamWorld(dc);
+  const int32_t* row_p = reinterpret_cast<const int32_t*>(rows) + start;
+  const int32_t* col_p = reinterpret_cast<const int32_t*>(cols) + start;
+  const int32_t* width_p = reinterpret_cast<const int32_t*>(widths) + start;
+  const int32_t* height_p = reinterpret_cast<const int32_t*>(heights) + start;
+  const ncclGin_WeakVASignalInc signal{as_win(sig_win), static_cast<size_t>(sig_off)};
+
+  if constexpr (HasPutTileLanes<ncclGin>::value) {
+    if (threadIdx.x >= warpSize) return 0;  // the first wave posts the whole plan
+    const int lane = static_cast<int>(threadIdx.x);
+    for (int64_t chunk = 0; chunk < count; chunk += warpSize) {
+      const int64_t i = chunk + lane;
+      const bool active = i < count;
+      const ncclCoopLanes lanes(static_cast<ncclCoopMask_t>(__ballot(active)));
+      if (active) {
+        const bool last = chunk + warpSize >= count;
+        const size_t off = static_cast<size_t>(row_p[i]) * src_pitch + static_cast<size_t>(col_p[i]) * stride_n;
+        const size_t d = static_cast<size_t>(dst_off) + off, s = static_cast<size_t>(src_off) + off;
+        const size_t w = static_cast<size_t>(width_p[i]), h = static_cast<size_t>(height_p[i]);
+        const bool sig = last && has_signal, cnt = last && counter >= 0;
+        const ncclGin_CounterInc ctr{static_cast<ncclGinCounter_t>(counter < 0 ? 0 : counter)};
+        if (sig && cnt) {
+          put_tile_lane(gin, lanes, team, peer, as_win(dst_win), d, dst_pitch, as_win(src_win), s, src_pitch, w, h,
+                        elem, signal, ctr);
+        } else if (sig) {
+          put_tile_lane(gin, lanes, team, peer, as_win(dst_win), d, dst_pitch, as_win(src_win), s, src_pitch, w, h,
+                        elem, signal, ncclGin_None{});
+        } else if (cnt) {
+          put_tile_lane(gin, lanes, team, peer, as_win(dst_win), d, dst_pitch, as_win(src_win), s, src_pitch, w, h,
+                        elem, ncclGin_None{}, ctr);
+        } else {
+          put_tile_lane(gin, lanes, team, peer, as_win(dst_win), d, dst_pitch, as_win(src_win), s, src_pitch, w, h,
+                        elem, ncclGin_None{}, ncclGin_None{});
+        }
+      }
+    }
+  } else {
+    for (int64_t i = 0; i < count; ++i) {
+      const bool last = i + 1 == count;
+      const size_t off = static_cast<size_t>(row_p[i]) * src_pitch + static_cast<size_t>(col_p[i]) * stride_n;
+      const size_t d = static_cast<size_t>(dst_off) + off, s = static_cast<size_t>(src_off) + off;
+      const size_t w = static_cast<size_t>(width_p[i]), h = static_cast<size_t>(height_p[i]);
+      if (last && has_signal) {
+        put_tile_counted(gin, team, peer, as_win(dst_win), d, dst_pitch, as_win(src_win), s, src_pitch, w, h, elem,
+                         signal, last ? counter : -1);
+      } else {
+        put_tile_counted(gin, team, peer, as_win(dst_win), d, dst_pitch, as_win(src_win), s, src_pitch, w, h, elem,
+                         ncclGin_None{}, last ? counter : -1);
+      }
+    }
+  }
   publish_descriptor();
   return 0;
 }

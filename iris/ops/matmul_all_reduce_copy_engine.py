@@ -295,55 +295,33 @@ def _gin_put_rects(
     dst_pitch,
     BACKEND: tl.constexpr,
 ):
-    """RCCL GIN (anvil SDMA) counterpart of iris.put_rects / put_signal_rects: one put_tile per
-    rectangle, the last one a put_tile_signal on ``signal_ptr`` (an int64 heap flag on ``to_rank``)
-    when ``signal`` is set. The peer's SDMA queue is in order, so the flag follows every rectangle.
+    """RCCL GIN (anvil SDMA) counterpart of iris.put_rects / put_signal_rects: the rectangles in one
+    wave-level batch (ncclGin::putTileLanes: one queue reservation and one doorbell), plus an add of 1 to
+    ``signal_ptr`` (an int64 heap flag on ``to_rank``) after every rectangle when ``signal`` is set.
     Program-wide, like every iris.rdma.device call: all arguments must be program-uniform."""
-    elem_size: tl.constexpr = from_base_ptr.dtype.element_ty.itemsize
-    src_bytes = from_base_ptr.to(tl.pointer_type(tl.int8))
-    dst_bytes = to_base_ptr.to(tl.pointer_type(tl.int8))
-    for i in range(transfer_count):
-        transfer_idx = transfer_start + i
-        row_offset = tl.load(transfer_row_offsets + transfer_idx).to(tl.int64)
-        col_offset = tl.load(transfer_col_offsets + transfer_idx).to(tl.int64)
-        width_bytes = tl.load(transfer_width_bytes + transfer_idx)
-        height = tl.load(transfer_heights + transfer_idx)
-        byte_offset = row_offset * src_pitch + col_offset * stride_n_bytes
-        if signal and (i == transfer_count - 1):
-            rdma.put_tile_signal(
-                src_bytes + byte_offset,
-                dst_bytes + byte_offset,
-                width_bytes,
-                height,
-                src_pitch,
-                dst_pitch,
-                elem_size,
-                from_rank,
-                to_rank,
-                heap_bases,
-                rdma_ctx,
-                0,
-                signal_ptr,
-                -1,
-                BACKEND,
-            )
-        else:
-            rdma.put_tile(
-                src_bytes + byte_offset,
-                dst_bytes + byte_offset,
-                width_bytes,
-                height,
-                src_pitch,
-                dst_pitch,
-                elem_size,
-                from_rank,
-                to_rank,
-                heap_bases,
-                rdma_ctx,
-                0,
-                -1,
-                BACKEND,
-            )
+    rdma.put_rects(
+        from_base_ptr,
+        to_base_ptr,
+        from_rank,
+        to_rank,
+        heap_bases,
+        rdma_ctx,
+        0,
+        transfer_row_offsets,
+        transfer_col_offsets,
+        transfer_width_bytes,
+        transfer_heights,
+        transfer_start,
+        transfer_count,
+        stride_n_bytes,
+        src_pitch,
+        dst_pitch,
+        from_base_ptr.dtype.element_ty.itemsize,
+        signal,
+        signal_ptr,
+        -1,
+        BACKEND,
+    )
 
 
 @triton.jit()

@@ -215,3 +215,64 @@ def wait_counter(rdma_ctx, context, counter, least, BACKEND: tl.constexpr):
     tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
     if BACKEND == RCCL_GIN:
         rccl_gin.wait_counter(tl.load(rdma_ctx), context, counter, least)
+
+
+@triton.jit
+def put_rects(
+    from_base_ptr,
+    to_base_ptr,
+    from_rank,
+    to_rank,
+    heap_bases,
+    rdma_ctx,
+    context,
+    transfer_row_offsets,
+    transfer_col_offsets,
+    transfer_width_bytes,
+    transfer_heights,
+    transfer_start,
+    transfer_count,
+    stride_n_bytes,
+    src_pitch,
+    dst_pitch,
+    elem_size,
+    signal,
+    signal_ptr,
+    counter,
+    BACKEND: tl.constexpr,
+):
+    """Put rectangles ``transfer_start .. +transfer_count`` of a transfer plan from ``from_base_ptr`` here to
+    ``to_base_ptr``'s counterpart on ``to_rank`` (the metadata arrays are int32: row and column of each
+    rectangle's origin, its width in bytes and its height; its byte offset, ``row * src_pitch + col *
+    stride_n_bytes``, is the same on both sides). If ``signal``, add 1 to the heap flag at ``signal_ptr``'s
+    counterpart on ``to_rank`` once every rectangle has landed; ``counter`` as for ``put_tile``.
+
+    RCCL GIN with ``ncclGin::putTileLanes`` submits the rectangles in wave-level batches (anvil SDMA: one
+    queue reservation and one doorbell per 64), like rocm-xio's put_rects."""
+    tl.static_assert(BACKEND == RCCL_GIN, "unknown RDMA backend id")
+    if BACKEND == RCCL_GIN:
+        comm = tl.load(rdma_ctx)
+        win = tl.load(rdma_ctx + 1)
+        rccl_gin.put_rects(
+            comm,
+            context,
+            to_rank,
+            win,
+            _offset(to_base_ptr, from_rank, heap_bases),
+            win,
+            _offset(from_base_ptr, from_rank, heap_bases),
+            tl.cast(transfer_row_offsets, tl.int64),
+            tl.cast(transfer_col_offsets, tl.int64),
+            tl.cast(transfer_width_bytes, tl.int64),
+            tl.cast(transfer_heights, tl.int64),
+            transfer_start,
+            transfer_count,
+            stride_n_bytes,
+            src_pitch,
+            dst_pitch,
+            elem_size,
+            signal,
+            win,
+            _offset(signal_ptr, from_rank, heap_bases),
+            counter,
+        )

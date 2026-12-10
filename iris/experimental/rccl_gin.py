@@ -424,6 +424,12 @@ _put_tile_signal = _extern(
     [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i32],
     _i32,
 )
+_put_rects = _extern(
+    "iris_gin_put_rects",
+    [_i64, _i32, _i32, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i64, _i32,
+     _i64, _i64, _i32],
+    _i32,
+)  # fmt: skip
 _read_counter = _extern("iris_gin_read_counter", [_i64, _i32, _i32], _i64)
 _wait_counter = _extern("iris_gin_wait_counter", [_i64, _i32, _i32, _i64], _i32)
 _flush = _extern("iris_gin_flush", [_i64, _i32], _i32)
@@ -544,6 +550,44 @@ def put_tile_signal(
         tl.cast(width, tl.int64),
         tl.cast(height, tl.int64),
         tl.cast(elem_size, tl.int64),
+        tl.cast(sig_win, tl.int64),
+        tl.cast(sig_offset, tl.int64),
+        tl.cast(counter, tl.int32),
+    )
+
+
+@triton.jit
+def put_rects(
+    comm, context, peer, dst_win, dst_offset, src_win, src_offset, rows, cols, widths, heights, start, count,
+    stride_n, src_pitch, dst_pitch, elem_size, has_signal, sig_win, sig_offset, counter,
+):  # fmt: skip
+    """Rectangles ``start .. start+count-1`` of a transfer plan (int32 arrays ``rows``, ``cols``, ``widths``
+    in bytes, ``heights``): rectangle i starts ``rows[i]*src_pitch + cols[i]*stride_n`` bytes after
+    ``src_offset`` here and ``dst_offset`` on ``peer``. If ``has_signal``, add 1 at ``sig_win+sig_offset``
+    on ``peer`` once every rectangle has landed; if ``counter`` >= 0, increment it once every source has
+    been read.
+
+    With ``ncclGin::putTileLanes`` the rectangles go out as wave-level batches (anvil SDMA: one queue
+    reservation and one doorbell per 64 rectangles); otherwise one ``putTile`` each."""
+    _put_rects(
+        tl.cast(comm, tl.int64),
+        tl.cast(context, tl.int32),
+        tl.cast(peer, tl.int32),
+        tl.cast(dst_win, tl.int64),
+        tl.cast(dst_offset, tl.int64),
+        tl.cast(src_win, tl.int64),
+        tl.cast(src_offset, tl.int64),
+        tl.cast(rows, tl.int64),
+        tl.cast(cols, tl.int64),
+        tl.cast(widths, tl.int64),
+        tl.cast(heights, tl.int64),
+        tl.cast(start, tl.int64),
+        tl.cast(count, tl.int64),
+        tl.cast(stride_n, tl.int64),
+        tl.cast(src_pitch, tl.int64),
+        tl.cast(dst_pitch, tl.int64),
+        tl.cast(elem_size, tl.int64),
+        tl.cast(has_signal, tl.int32),
         tl.cast(sig_win, tl.int64),
         tl.cast(sig_offset, tl.int64),
         tl.cast(counter, tl.int32),
