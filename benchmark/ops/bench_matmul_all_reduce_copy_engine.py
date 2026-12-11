@@ -32,6 +32,14 @@ def _make_selector(M: int, N: int, K: int, dtype: torch.dtype, device: torch.dev
     )
 
 
+def _select_layout(variant: str, world_size: int, num_xcds: int) -> str:
+    # Compact transfers need one rank per XCD. Preserve the posting mode
+    # when switching to a partition by rows.
+    if world_size != num_xcds and variant in ("two_shot", "two_shot_gpu_init"):
+        return f"{variant}_row_major"
+    return variant
+
+
 def _register_copy_engine(state, ctx, *, variant: str, prepost: bool = False) -> None:
     M, N, K = state["M"], state["N"], state["K"]
     dtype = state["dtype"]
@@ -40,10 +48,6 @@ def _register_copy_engine(state, ctx, *, variant: str, prepost: bool = False) ->
 
     if variant in ("two_shot_gpu_init_row_major", "two_shot_gpu_init") and prepost:
         state.skip(f"{variant} posts SDMA transfers from the GEMM kernel; host prepost is not used")
-
-    device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    # Don't create selector here - let preamble create partition-aware selector
-    # selector = _make_selector(M, N, K, dtype, device)
 
     if variant == "one_shot" and world_size * M * N > _MAX_ONE_SHOT_INBOX_ELEMENTS:
         state.skip(f"one_shot requires world_size * M * N <= 2**31 elements (got {world_size * M * N})")
@@ -54,6 +58,8 @@ def _register_copy_engine(state, ctx, *, variant: str, prepost: bool = False) ->
     B = ctx.randn((K, N), dtype=dtype)
     C = ctx.zeros((M, N), dtype=dtype)
 
+    selector = _make_selector(M, N, K, dtype, A.device)
+    variant = _select_layout(variant, world_size, selector.num_sms)
     config = FusedConfig(all_reduce_variant=variant)
     workspace = matmul_all_reduce_copy_engine_preamble(
         ctx,
@@ -61,7 +67,7 @@ def _register_copy_engine(state, ctx, *, variant: str, prepost: bool = False) ->
         A,
         B,
         config=config,
-        # selector=selector,  # Let preamble create partition-aware selector
+        selector=selector,
     )
 
     prepost_transfers = prepost
@@ -127,6 +133,8 @@ def _register_copy_engine(state, ctx, *, variant: str, prepost: bool = False) ->
     state.add_counter("reduce_block_n", launch["reduce_block_size_n"])
     state.add_counter("reduce_num_sms", launch.get("reduce_num_sms", 0))
     state.add_counter("variant_one_shot", 1.0 if variant == "one_shot" else 0.0)
+    state.add_counter("row_major", int(variant.endswith("_row_major")))
+    state.add_counter("transfers_preposted", int(prepost_transfers))
     state.add_counter("variant_two_shot", 1.0 if variant == "two_shot" else 0.0)
     state.add_counter("variant_two_shot_gpu_init_row_major", 1.0 if variant == "two_shot_gpu_init_row_major" else 0.0)
     state.add_counter("gpu_init_row_major", 1.0 if variant == "two_shot_gpu_init_row_major" else 0.0)
