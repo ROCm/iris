@@ -280,8 +280,9 @@ BENCHMARK_CONFIGS = {
         "copy_engine_device_two_shot_gpu_init": {
             "script": "benchmark/ops/bench_matmul_all_reduce_copy_engine.py",
             "benchmark_filter": "^matmul_all_reduce_copy_engine$",
-            "axes": {"m": "M", "n": "N", "k": "K", "variant": "variant"},
+            "axes": {"m": "M", "n": "N", "k": "K", "variant": "variant", "prepost": "prepost"},
             "variant": "two_shot_gpu_init",
+            "prepost": False,
         },
         # "copy_engine_device_one_shot_prepost": {
         #     "script": "benchmark/ops/bench_matmul_all_reduce_copy_engine.py",
@@ -476,6 +477,7 @@ def _run_bench_benchmark(
     heap_size: int,
     operation: str,
     variant: Optional[str] = None,
+    prepost: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -521,6 +523,8 @@ def _run_bench_benchmark(
     # Add variant parameter if present (for matmul_all_reduce)
     if variant is not None and "variant" in axes:
         cmd.append(f"--axis_{axes['variant']}={variant}")
+    if prepost is not None:
+        cmd.append(f"--axis_{axes['prepost']}={int(prepost)}")
 
     log(f"  Running {benchmark_name}: M={m_value}, N={n_value}, K={k_value}")
     log(f"    Heap size: {heap_size / (1 << 30):.2f} GB")
@@ -660,6 +664,7 @@ def run_benchmark(
         heap_size,
         operation,
         bench_config.get("variant"),
+        bench_config.get("prepost"),
     )
 
 

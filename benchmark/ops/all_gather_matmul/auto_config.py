@@ -48,6 +48,7 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass, field
+from math import gcd
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -253,6 +254,13 @@ def _load_default_config() -> dict:
     return {}
 
 
+def _complete_fetch_groups(M: int, K: int, shape_data: dict) -> bool:
+    # A partial group can leave flags that the fetcher never publishes.
+    config, hbm = _extract_shape_params(shape_data)
+    rows = config["block_size_m"] * config["group_size_m"] * hbm["num_fetch_stages"]
+    return M % rows == 0 and K % (config["block_size_k"] * hbm["k_per_flag"]) == 0
+
+
 def _find_nearest_shape(M: int, N: int, K: int, shapes: dict, tolerance: float = 0.15) -> Optional[str]:
     """Find the nearest matching shape in the config database.
 
@@ -284,6 +292,9 @@ def _find_nearest_shape(M: int, N: int, K: int, shapes: dict, tolerance: float =
         rk = abs(K - sk) / sk
 
         if rm > tolerance or rn > tolerance or rk > tolerance:
+            continue
+
+        if not _complete_fetch_groups(M, K, shape_data):
             continue
 
         # Geometric distance in log space
@@ -319,9 +330,10 @@ def _apply_heuristic(M: int, N: int, K: int, arch: str = "mi300x") -> Tuple[Dict
     num_k_blocks = K // bk
 
     if arch == "mi355x":
-        bm = 256
+        # Fetchers read complete tiles and publish flags in complete M groups.
+        bm = gcd(M, 256)
         num_m_tiles = M // bm
-        gm = 4 if M <= 32768 else 8
+        gm = gcd(num_m_tiles, 4 if M <= 32768 else 8)
         config_params = {
             "block_size_m": bm,
             "block_size_n": 256,
@@ -344,12 +356,16 @@ def _apply_heuristic(M: int, N: int, K: int, arch: str = "mi300x") -> Tuple[Dict
         return config_params, hbm_params
 
     # MI300X heuristics
-    if M <= 16384:
-        bm = 128
-    else:
-        bm = 256
-
+    bm = gcd(M, 128 if M <= 16384 else 256)
     num_m_tiles = M // bm
+
+    if num_m_tiles >= 512:
+        nfs = 4
+    elif num_m_tiles >= 64:
+        nfs = 2
+    else:
+        nfs = 1
+    nfs = gcd(num_m_tiles, nfs)
 
     if M <= 8192:
         gm = 8
@@ -362,7 +378,7 @@ def _apply_heuristic(M: int, N: int, K: int, arch: str = "mi300x") -> Tuple[Dict
         "block_size_m": bm,
         "block_size_n": 256,
         "block_size_k": bk,
-        "group_size_m": gm,
+        "group_size_m": gcd(num_m_tiles // nfs, gm),
         "num_warps": 8,
         "num_stages": 2,
         "num_xcds": 8,
@@ -388,13 +404,6 @@ def _apply_heuristic(M: int, N: int, K: int, arch: str = "mi300x") -> Tuple[Dict
         fs = 32
     else:
         fs = 52
-
-    if num_m_tiles >= 512:
-        nfs = 4
-    elif num_m_tiles >= 64:
-        nfs = 2
-    else:
-        nfs = 1
 
     hbm_params = {
         "k_per_flag": kpf,
@@ -443,8 +452,6 @@ def select_ag_mm_config(
         >>> result.enabled
         True
         >>> config = result.to_fused_config()
-        >>> result.hbm_buffer_params
-        {'k_per_flag': 32, 'num_fetch_sms': 4, 'num_fetch_stages': 64, 'first_stage_fetch_sms': 52}
 
         >>> result = select_ag_mm_config(4096, 4096, 4096, world_size=2)
         >>> result.enabled
@@ -470,7 +477,7 @@ def select_ag_mm_config(
         # Look for exact shape match
         shape_key = f"{M}x{N}x{K}"
         shapes = data.get("shapes", {})
-        if shape_key in shapes:
+        if shape_key in shapes and _complete_fetch_groups(M, K, shapes[shape_key]):
             shape_data = shapes[shape_key]
             cfg, hbm = _extract_shape_params(shape_data)
             return AutoConfigResult(

@@ -21,7 +21,8 @@ dependencies = [
     "numpy",
     "requests",
     "ruff",
-    "tritonblas @ git+https://github.com/ROCm/tritonBLAS.git@muhaawad/iris",
+    # Copy-engine all-gather requires create_wait_config and make_wait_view.
+    "tritonblas @ git+https://github.com/ROCm/tritonBLAS.git@55f5c53f86ee2dfad694d2388f914cebbadd6093",
     "rocm-xio @ git+https://github.com/ROCm/rocm-xio.git@dev/dasidler/sdma-ep-tile-if",
 ]
 

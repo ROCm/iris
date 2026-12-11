@@ -32,3 +32,26 @@ We've curated a growing collection of practical examples that showcase the power
 ### Utilities
 - **[benchmark](https://github.com/ROCm/iris/tree/main/examples/benchmark)**: Benchmarking utilities and performance testing tools
 - **[common](https://github.com/ROCm/iris/tree/main/examples/common)**: Common utilities and shared code for examples
+
+## Model benchmarks
+
+Use `benchmark/ops/model_sweep.py` to time collective operations on individual
+layer shapes from the model registry. For a 128-token batch on two GPUs, run
+
+```shell
+python benchmark/ops/model_sweep.py --operation all_gather_matmul --models deepseek_v3 --tp-degree 2 --batch-sizes 128
+python benchmark/ops/model_sweep.py --operation matmul_all_reduce --models deepseek_v3 --tp-degree 2 --batch-sizes 128
+```
+
+For a short emulation run, add `--n-warmup 0 --n-repeat 1`. This runs each
+child once before the single timed iteration.
+
+The copy-engine two-shot all-reduce benchmark uses compact transfers when the
+rank count matches the XCD count. Otherwise it partitions the output by rows,
+which requires the number of rows to be divisible by the rank count. In the
+JSON results, `row_major` identifies this layout and `transfers_preposted`
+indicates whether the host queued transfers before the timed call.
+
+The sweep saves results even if a child benchmark fails and returns a nonzero
+exit status if any benchmark failed. Intentional skips include a reason in
+the JSON results.

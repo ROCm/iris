@@ -55,7 +55,7 @@ from sweep_bench import (
 DECODE_BATCH_SIZES = [32, 128]  # Online inference decode
 PREFILL_BATCH_SIZES = [2048, 4096]  # Prefill / context ingestion
 TRAINING_BATCH_SIZES = [16384, 32768]  # Long-context training
-ALL_BATCH_SIZES = [128, 512, 2048, 8192, 32768] #DECODE_BATCH_SIZES + PREFILL_BATCH_SIZES + TRAINING_BATCH_SIZES
+ALL_BATCH_SIZES = [128, 512, 2048, 8192, 32768]  # DECODE_BATCH_SIZES + PREFILL_BATCH_SIZES + TRAINING_BATCH_SIZES
 
 # Operation mapping: sweep operation type → which OperationTypes to benchmark
 # Different sweep operations use different TP sharding patterns even for the same layer
@@ -92,6 +92,9 @@ def _run_bench_benchmark(
     operation: str,
     variant: Optional[str] = None,
     tp_degree: int = NUM_GPUS,
+    prepost: Optional[bool] = None,
+    n_warmup: Optional[int] = None,
+    n_repeat: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run a benchmark with dimensions already computed by compute_dimensions().
 
@@ -123,6 +126,12 @@ def _run_bench_benchmark(
     # Add variant parameter if present (for matmul_all_reduce)
     if variant is not None and "variant" in axes:
         cmd.append(f"--axis_{axes['variant']}={variant}")
+    if prepost is not None:
+        cmd.append(f"--axis_{axes['prepost']}={int(prepost)}")
+    if n_warmup is not None:
+        cmd.append(f"--n_warmup={n_warmup}")
+    if n_repeat is not None:
+        cmd.append(f"--n_repeat={n_repeat}")
 
     log(f"  Running {benchmark_name}: M={m}, N={n}, K={k}")
     log(f"    Heap size: {heap_size / (1 << 30):.2f} GB")
@@ -168,14 +177,14 @@ def _run_bench_benchmark(
 
         with open(benchmark_out, "r") as f:
             records = json.load(f)
-        if not isinstance(records, list) or not records:
-            log("    ✗ Failed: bench JSON output was empty")
+        if not isinstance(records, list) or len(records) != 1:
+            log("    ✗ Failed: expected exactly one benchmark result")
             return None
 
-        record = next((r for r in records if not r.get("skipped")), None)
-        if record is None:
-            skip_reason = records[0].get("skip_reason", "")
-            log(f"    ✗ Failed: benchmark was skipped ({skip_reason})")
+        record = records[0]
+        if record.get("skipped"):
+            skip_reason = record.get("skip_reason", "")
+            log(f"    Benchmark was skipped ({skip_reason})")
             return {"status": "SKIPPED", "skip_reason": skip_reason}
 
         params = record.get("params", {})
@@ -316,8 +325,7 @@ def main():
         "--models",
         type=str,
         default=None,
-        help="Comma-separated model names (default: all models). "
-        f"Available: {', '.join(MODELS.keys())}",
+        help=f"Comma-separated model names (default: all models). Available: {', '.join(MODELS.keys())}",
     )
     parser.add_argument(
         "--batch-sizes",
@@ -339,7 +347,13 @@ def main():
         default=None,
         help="Output JSON file (default: benchmark/ops/model_sweep_results_{operation}.json)",
     )
+    parser.add_argument("--n-warmup", type=int, help="Warmup iterations per child benchmark")
+    parser.add_argument("--n-repeat", type=int, help="Timed iterations per child benchmark")
     args = parser.parse_args()
+    if args.n_warmup is not None and args.n_warmup < 0:
+        parser.error("--n-warmup must be nonnegative")
+    if args.n_repeat is not None and args.n_repeat < 1:
+        parser.error("--n-repeat must be positive")
 
     # Parse models
     if args.models:
@@ -399,6 +413,7 @@ def main():
     log("")
 
     results = []
+    failed = 0
 
     log(f"Running {len(dimension_configs)} dimension configurations...\n")
 
@@ -444,12 +459,16 @@ def main():
                 operation=operation,
                 variant=bench_config.get("variant"),
                 tp_degree=args.tp_degree,
+                prepost=bench_config.get("prepost"),
+                n_warmup=args.n_warmup,
+                n_repeat=args.n_repeat,
             )
 
             if result is not None:
                 row["benchmarks"][bench_key] = result
             else:
                 row["benchmarks"][bench_key] = {"status": "FAILED"}
+                failed += 1
 
         results.append(row)
         log("")
@@ -463,10 +482,10 @@ def main():
     log(f"✓ Results saved to {output_file}\n")
 
     log("\n" + "=" * 80)
-    log("Model sweep complete!")
+    log(f"Model sweep complete with {failed} failed benchmarks.")
     log("=" * 80)
 
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

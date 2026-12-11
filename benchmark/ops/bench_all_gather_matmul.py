@@ -170,8 +170,12 @@ def all_gather_matmul_hbm_buffer(state, ctx):
     K_local = K // world_size
 
     result = select_ag_mm_config(M, N, K, world_size=world_size)
+    if not result.enabled:
+        state.skip(result.source)
     config = result.to_fused_config()
     hbm = result.hbm_buffer_params
+    if K_local % config.block_size_k:
+        state.skip(f"HBM fetch requires K per rank to be divisible by {config.block_size_k}")
 
     torch.manual_seed(123 + rank)
     A_sharded = ctx.randn((M, K_local), dtype=dtype)  # Shard along K

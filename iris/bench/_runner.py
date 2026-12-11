@@ -71,6 +71,7 @@ def _parse_axis_values(raw: str, axis_name: str) -> list[Any]:
     - ``pow2:8:13``  — ``power_of_two(8, 13)``
     - ``lin:64:256:64`` — ``linear_range(64, 256, 64)``
     - dtype names: ``fp16``, ``fp32``, ``bf16``
+    - booleans: ``true``, ``false``
     """
     raw = raw.strip()
 
@@ -111,6 +112,8 @@ def _parse_axis_values(raw: str, axis_name: str) -> list[Any]:
         return [_DTYPE_MAP[t.lower()] for t in tokens]
     if all(t.lower() in _DTYPE_MAP for t in tokens):
         return [_DTYPE_MAP[t.lower()] for t in tokens]
+    if all(t.lower() in ("true", "false") for t in tokens):
+        return [t.lower() == "true" for t in tokens]
 
     # Try integers
     try:
