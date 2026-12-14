@@ -3,6 +3,8 @@
 
 # SDMA packet emitters, checked by writing packets into an ordinary buffer (not a queue).
 
+import re
+
 import pytest
 import torch
 import triton
@@ -59,10 +61,11 @@ def test_atomic_opcode(op, ret, is_64_bit, expected):
 
 
 # put() through a copy-engine context whose queue, pointers and doorbell are ordinary buffers.
+# The last context slot holds the cached HW read index (0, like a fresh Iris context).
 def _fake_copy_engine_ctx():
     queue = torch.full((sdma_ep.SDMA_QUEUE_SIZE // 4,), SENTINEL, dtype=torch.int32, device="cuda")
     ptrs = torch.zeros(5, dtype=torch.int64, device="cuda")  # rptr, wptr, doorbell, cached wptr, committed wptr
-    ctx = torch.zeros(sdma_ep.QUEUE_DEVICE_CTX_SIZE, dtype=torch.int64, device="cuda")
+    ctx = torch.zeros(sdma_utils.queue_ctx_size(), dtype=torch.int64, device="cuda")
     ctx[0] = queue.data_ptr()
     for i in range(5):
         ctx[1 + i] = ptrs.data_ptr() + 8 * i
@@ -155,6 +158,70 @@ def test_atomic_add_opcode(dtype, opcode):
     assert _dwords(queue, 9) == [(opcode << 25) | 0xA, addr & 0xFFFFFFFF, addr >> 32, 5, 0, 0, 0, 0, SENTINEL]
 
 
+def _start_queue_at(ptrs, index):
+    """Pretend ``index`` bytes were already submitted and consumed: every queue pointer sits at ``index``."""
+    ptrs.fill_(index)
+
+
+def _put_2d(ctx, src, dst, heap_bases):
+    _put_2d_kernel[(1,)](src, dst, 5, heap_bases, ctx, STRIDE=64, BLOCK=16)
+
+
+def _atomic_add(ctx, flag, heap_bases):
+    _atomic_add_kernel[(1,)](flag, heap_bases, ctx)
+
+
+@pytest.mark.parametrize("op", ["atomic_add", "put_2d"])
+@pytest.mark.parametrize("dwords_before_end", [1, 2, 7])
+def test_command_straddles_ring_end(op, dwords_before_end):
+    """A command that crosses the end of the ring continues at its start, without NOP padding."""
+    heap_bases = torch.zeros(1, dtype=torch.int64, device="cuda")
+    src = torch.zeros(64 * 64, dtype=torch.float32, device="cuda")
+    dst = torch.zeros(64 * 64, dtype=torch.float32, device="cuda")
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    emit, n_bytes = {
+        "atomic_add": (lambda c: _atomic_add(c, flag, heap_bases), sdma_ep.ATOMIC_COMMAND_BYTES),
+        "put_2d": (lambda c: _put_2d(c, src, dst, heap_bases), sdma_ep.COPY_LINEAR_SUB_WINDOW_COMMAND_BYTES),
+    }[op]
+    n_dw = n_bytes // 4
+
+    ctx, queue, ptrs = _fake_copy_engine_ctx()
+    emit(ctx)
+    expected = _dwords(queue, n_dw)
+
+    # Third lap around the ring, ``dwords_before_end`` dwords before its end
+    start = 3 * sdma_ep.SDMA_QUEUE_SIZE - 4 * dwords_before_end
+    ctx, queue, ptrs = _fake_copy_engine_ctx()
+    _start_queue_at(ptrs, start)
+    emit(ctx)
+    tail = [v & 0xFFFFFFFF for v in queue[-dwords_before_end - 1 :].cpu().tolist()]
+    assert tail == [SENTINEL] + expected[:dwords_before_end]
+    assert _dwords(queue, n_dw - dwords_before_end + 1) == expected[dwords_before_end:] + [SENTINEL]
+    # wptr, doorbell, cached wptr and committed wptr all advance by exactly the command
+    assert ptrs[1:].tolist() == [start + n_bytes] * 4
+
+
+def test_reservation_refreshes_cached_read_index():
+    """The HW read pointer is read only when the cached read index says the ring is full."""
+    heap_bases = torch.zeros(1, dtype=torch.int64, device="cuda")
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    start = 2 * sdma_ep.SDMA_QUEUE_SIZE
+    cached = sdma_utils.queue_ctx_size() - 1
+
+    # Cached index 0 is more than a ring behind: refreshed from the HW read pointer
+    ctx, queue, ptrs = _fake_copy_engine_ctx()
+    _start_queue_at(ptrs, start)
+    _atomic_add(ctx, flag, heap_bases)
+    assert ctx[cached].item() == start
+
+    # Cached index within a ring of the reservation: kept, the HW read pointer is not consulted
+    ctx, queue, ptrs = _fake_copy_engine_ctx()
+    _start_queue_at(ptrs, start)
+    ctx[cached] = start - 64
+    _atomic_add(ctx, flag, heap_bases)
+    assert ctx[cached].item() == start - 64
+
+
 @triton.jit
 def _emit_copy(buf, size, src, dst):
     sdma_utils.place_copy_packet(buf, tl.full((), 0, tl.uint64), size, src, dst)
@@ -168,6 +235,23 @@ def _emit_poll(buf, flag, expected):
 @triton.jit
 def _emit_nop(buf, padding_bytes):
     sdma_utils.place_nop_packet(buf, tl.full((), 0, tl.uint64), padding_bytes)
+
+
+@triton.jit
+def _emit_sub_window(buf, src, dst, width, height, src_pitch, dst_pitch):
+    sdma_utils.place_sub_window_copy_packet(
+        buf, tl.full((), 0, tl.uint64), src, dst, width, height, src_pitch, dst_pitch, 3, 4, 5, 6
+    )
+
+
+def test_sub_window_copy_packet():
+    buf = _buffer()
+    dst = ADDR + 0x1000
+    _emit_sub_window[(1,)](buf, ADDR, dst, 256, 64, 1024, 2048)
+    # op 1, sub-op 0x24; src base, x, y, z, pitch - 1, slice pitch; dst likewise; rect width - 1, height - 1, depth
+    src_part = [ADDR & 0xFFFFFFFF, ADDR >> 32, 3, 4, 0, 1023, 0, 0]
+    dst_part = [dst & 0xFFFFFFFF, dst >> 32, 5, 6, 0, 2047, 0, 0]
+    assert _dwords(buf, 21) == [0x24 << 8 | 1] + src_part + dst_part + [255, 63, 0, SENTINEL]
 
 
 def test_copy_linear_packet():
@@ -191,3 +275,25 @@ def test_nop_packet():
     _emit_nop[(1,)](buf, 5 * 4)
     # op 0, count = dwords - 1 at bits 29:16, then zeros
     assert _dwords(buf, 6) == [4 << 16, 0, 0, 0, 0, SENTINEL]
+
+
+# Performance guard, not a correctness check: each packet must reach the ring as one store instruction. The packet
+# stores are .wt, i.e. volatile, and the AMDGPU backend waits for every volatile store to complete before issuing
+# the next one, so writing a packet dword by dword costs one uncached round trip per dword (~6.7 us for a copy +
+# atomic instead of ~0.04 us). The contents tests above would still pass with per-dword stores.
+@pytest.mark.parametrize(
+    "name, launch",
+    [
+        ("atomic", lambda buf: _emit_atomic[(1,)](buf, ADDR, 3, 5, OP=15, RETURN=True, IS_64_BIT=True)),
+        ("copy_linear", lambda buf: _emit_copy[(1,)](buf, 4096, ADDR, ADDR + 0x1000)),
+        ("poll_regmem", lambda buf: _emit_poll[(1,)](buf, ADDR, 7)),
+        ("sub_window_copy", lambda buf: _emit_sub_window[(1,)](buf, ADDR, ADDR + 0x1000, 256, 64, 1024, 2048)),
+    ],
+)
+def test_packet_is_one_store_instruction(name, launch):
+    amdgcn = launch(_buffer()).asm["amdgcn"]
+    stores = re.findall(r"^\s*((?:global|buffer|flat)_store\w*)", amdgcn, flags=re.MULTILINE)
+    assert len(stores) == 1, (
+        f"the {name} packet is written with {len(stores)} store instructions ({stores}); per-dword .wt stores "
+        "serialize on the uncached ring, build the packet with _packet_dword and write it with _store_packet"
+    )

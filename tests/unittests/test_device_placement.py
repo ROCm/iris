@@ -3,7 +3,6 @@
 
 import ctypes
 import importlib.util
-import os
 from datetime import timedelta
 
 import numpy as np
@@ -15,6 +14,7 @@ import triton
 import triton.language as tl
 
 import iris
+from _device_placement_child import placed_rank
 
 BLOCK_SIZE = 64
 HAS_XIO = importlib.util.find_spec("xio") is not None
@@ -83,21 +83,8 @@ def _check_copy_engine(shmem, rank, num_ranks):
         torch.testing.assert_close(dst[sender * BLOCK_SIZE : (sender + 1) * BLOCK_SIZE], expected, rtol=0, atol=0)
 
 
-def _placed_rank(rank, bus_ids, gpus, allocator_type, engines, reverse_visibility, store_path):
-    # The spawned world must not join the runner's torchrun store or inherit its rank variables.
-    for name in ("TORCHELASTIC_USE_AGENT_STORE", "IRIS_ALLOCATOR", "RANK", "LOCAL_RANK", "WORLD_SIZE"):
-        os.environ.pop(name, None)
-    visible = list(range(len(bus_ids)))
-    if reverse_visibility and rank % 2:
-        # This rank numbers the GPUs in the opposite order, so device ordinals differ between the ranks.
-        # Set before anything initializes HIP in this process, which reads it once.
-        parent = os.environ.get("HIP_VISIBLE_DEVICES")
-        parent = parent.split(",") if parent else [str(i) for i in visible]
-        os.environ["HIP_VISIBLE_DEVICES"] = ",".join(reversed(parent))
-        visible.reverse()
-    ordinal = {physical: local for local, physical in enumerate(visible)}
-    gpu = ordinal[gpus[rank]]
-    assert torch.cuda.get_device_properties(gpu).pci_bus_id == bus_ids[gpus[rank]]
+def run_placed_rank(rank, gpu, ordinal, gpus, allocator_type, engines, store_path):
+    """Body of a spawned rank; _device_placement_child.placed_rank calls it once the rank's GPU is known."""
     dist.init_process_group(
         "nccl",
         init_method=f"file://{store_path}",
@@ -166,8 +153,8 @@ def test_ranks_placed_off_rank_mod_gpus(allocator_type, engines, reverse_visibil
             gpus = (num_gpus - 2, num_gpus - 1)
             bus_ids = [torch.cuda.get_device_properties(i).pci_bus_id for i in range(num_gpus)]
             mp.spawn(
-                _placed_rank,
-                args=(bus_ids, gpus, allocator_type, engines, reverse_visibility, str(store_path)),
+                placed_rank,
+                args=(__name__, bus_ids, gpus, allocator_type, engines, reverse_visibility, str(store_path)),
                 nprocs=len(gpus),
                 join=True,
             )

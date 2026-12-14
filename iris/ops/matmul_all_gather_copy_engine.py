@@ -11,7 +11,6 @@ This variant uses SDMA hardware for data movement instead of compute shader scat
 """
 
 from typing import Optional
-import time
 import torch
 import triton
 import triton.language as tl
@@ -21,11 +20,6 @@ from .workspace import FusedWorkspace
 from tritonblas.matmul import persistent_matmul_lt
 from tritonblas.config import EpilogueConfig
 from .tritonblas_launch_wave_schedule import build_launch_wave_plan
-
-
-@triton.jit()
-def wait_cnt():
-    tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
 
 
 @triton.jit()
@@ -302,7 +296,6 @@ def matmul_all_gather_copy_engine(
     async_op: bool = False,
     workspace: Optional[FusedWorkspace] = None,
     flag_iteration: int = 0,
-    verbose: bool = False,
 ) -> FusedWorkspace:
     """
     Fused matrix multiplication and all-gather using SDMA (copy engine) for scatter.
@@ -324,7 +317,6 @@ def matmul_all_gather_copy_engine(
         flag_iteration: Launch generation for cumulative batch counters.
                         Batch readiness counters are not reset each iteration;
                         the submit kernel waits for the generation-adjusted target.
-        verbose: If True, print submit/main/quiet timing breakdown in sync mode
 
     Returns:
         FusedWorkspace object
@@ -341,27 +333,6 @@ def matmul_all_gather_copy_engine(
 
     M = M_local * world_size
     assert output_tensor.shape == (M, N), f"Output must be ({M}, {N}), got {output_tensor.shape}"
-
-    timing_events = None
-    cpu_timing = None
-    if verbose:
-        current_stream = torch.cuda.current_stream(device=A.device)
-        timing_events = {
-            "stream": current_stream,
-            "submit_start": torch.cuda.Event(enable_timing=True),
-            "submit_end": torch.cuda.Event(enable_timing=True),
-            "main_start": torch.cuda.Event(enable_timing=True),
-            "main_end": torch.cuda.Event(enable_timing=True),
-            "quiet_start": torch.cuda.Event(enable_timing=True),
-            "quiet_end": torch.cuda.Event(enable_timing=True),
-        }
-        cpu_timing = {
-            "total_start": time.perf_counter(),
-            "submit_launch_ms": 0.0,
-            "main_launch_ms": 0.0,
-            "quiet_cpu_ms": 0.0,
-            "sync_wait_ms": 0.0,
-        }
 
     # Allocate workspace if not provided
     if workspace is None:
@@ -382,12 +353,11 @@ def matmul_all_gather_copy_engine(
         output_tensor.element_size(),
     )
 
-    # Get metadata from workspace after any schedule planning.
-    num_batches = workspace.num_batches
+    shmem.debug(
+        f"matmul_all_gather_copy_engine: {workspace.num_waves} launch waves "
+        f"(wave_size={launch_wave_plan.wave_size}, max_tiles_per_wave={workspace.max_tiles_per_wave})"
+    )
 
-    if timing_events is not None:
-        timing_events["submit_start"].record(timing_events["stream"])
-    submit_launch_start = time.perf_counter() if cpu_timing is not None else None
     submit_grid = (world_size,)
     c_local_base = output_tensor[rank * M_local :, :]
     _launch_wave_wait_submit_kernel[submit_grid](
@@ -412,19 +382,10 @@ def matmul_all_gather_copy_engine(
         stride_cm,
         stride_cn,
     )
-    if cpu_timing is not None:
-        cpu_timing["submit_launch_ms"] = (time.perf_counter() - submit_launch_start) * 1000.0
-    if timing_events is not None:
-        timing_events["submit_end"].record(timing_events["stream"])
 
     # Launch GEMM after submission so SDMA can wait autonomously.
-    if timing_events is not None:
-        timing_events["main_start"].record(timing_events["stream"])
-    main_launch_start = time.perf_counter() if cpu_timing is not None else None
     if bias is not None:
-        import warnings
-
-        warnings.warn(
+        shmem.warning(
             "Bias is not yet supported in the tritonBLAS SignalView path for "
             "matmul_all_gather_copy_engine. Ignoring bias for this launch."
         )
@@ -444,51 +405,14 @@ def matmul_all_gather_copy_engine(
         work_stealing=False,
         epilogue_config=epilogue_config,
     )
-    if cpu_timing is not None:
-        cpu_timing["main_launch_ms"] = (time.perf_counter() - main_launch_start) * 1000.0
-    if timing_events is not None:
-        timing_events["main_end"].record(timing_events["stream"])
 
     if not async_op:
-        wait_cpu_start = time.perf_counter() if cpu_timing is not None else None
-        if timing_events is not None:
-            timing_events["quiet_start"].record(timing_events["stream"])
         _wait_completion_signals_kernel[(world_size,)](
             workspace.completion_signals,
             flag_iteration + 1,
             rank,
             world_size,
         )
-        if timing_events is not None:
-            timing_events["quiet_end"].record(timing_events["stream"])
-        sync_wait_start = time.perf_counter() if cpu_timing is not None else None
         torch.cuda.synchronize()
-        if cpu_timing is not None:
-            cpu_timing["sync_wait_ms"] = (time.perf_counter() - sync_wait_start) * 1000.0
-            cpu_timing["quiet_cpu_ms"] = (time.perf_counter() - wait_cpu_start) * 1000.0
-
-        if verbose and rank == 0:
-            submit_ms = timing_events["submit_start"].elapsed_time(timing_events["submit_end"])
-            main_ms = timing_events["main_start"].elapsed_time(timing_events["main_end"])
-            quiet_ms = timing_events["quiet_start"].elapsed_time(timing_events["quiet_end"])
-            gpu_total_ms = submit_ms + main_ms + quiet_ms
-            cpu_launch_total_ms = cpu_timing["submit_launch_ms"] + cpu_timing["main_launch_ms"]
-            cpu_total_ms = (time.perf_counter() - cpu_timing["total_start"]) * 1000.0
-            tile_transfer_count = (world_size - 1) * getattr(workspace, "num_transfers", num_batches)
-            shmem.info(
-                f"[Rank {rank}] Device copy-engine GPU timing. "
-                f"Submit: {submit_ms:.2f}ms, Main: {main_ms:.2f}ms, Wait: {quiet_ms:.2f}ms, "
-                f"GPU total: {gpu_total_ms:.2f}ms"
-            )
-            shmem.info(
-                f"[Rank {rank}] Device copy-engine CPU timing. "
-                f"Submit launch: {cpu_timing['submit_launch_ms']:.2f}ms, "
-                f"Main launch: {cpu_timing['main_launch_ms']:.2f}ms, "
-                f"Launch total: {cpu_launch_total_ms:.2f}ms, "
-                f"Wait: {cpu_timing['quiet_cpu_ms']:.2f}ms, "
-                f"Barrier wait: {cpu_timing['sync_wait_ms']:.2f}ms, "
-                f"CPU total: {cpu_total_ms:.2f}ms, "
-                f"transfers={tile_transfer_count}"
-            )
 
     return workspace
