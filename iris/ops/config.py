@@ -35,8 +35,9 @@ class FusedConfig:
                 a context created with engines=("sdma",); matmul_reduce_scatter only). Default: "cu".
         all_reduce_variant: All-reduce algorithm variant. Options: "atomic", "ring",
                            "one_shot", "two_shot", "two_shot_row_major", "two_shot_compact",
-                           "spinlock". Default: "two_shot". ``matmul_all_reduce`` supports
-                           "one_shot", "two_shot", "two_shot_row_major" and "two_shot_compact".
+                           "spinlock". Default: "two_shot". The two-shot variants of
+                           ``matmul_all_reduce`` take their tiles from the tritonBLAS selector,
+                           not from the block sizes above.
         all_reduce_num_rings: Number of concurrent rings (for ring variant). Default: 1.
 
     Example:

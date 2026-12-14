@@ -24,20 +24,15 @@ class FusedWorkspace:
         dtype: Data type of tensors
         world_size: Number of ranks in the communicator
         variant: Algorithm variant (for operations that support multiple variants)
-        selector: Optional tritonBLAS tile selector used to derive launch parameters
-        config: Optional resolved config (e.g. with ``two_shot`` resolved to a concrete variant)
-        launch_params: Cached launch metadata derived during preamble
-        generation: Number of launches so far; cumulative signal counters are compared against it
 
         # Temporary buffers
         aux_buffer: Generic auxiliary buffer for intermediate results (gathered data, temp results, etc.)
         locks: Lock array for spinlock synchronization
-        a_inbox: Receiver-side inbox holding partial results published by other ranks
-        completion_signals: Cumulative arrival counters for the kernel exit barrier
-        compact_xcd_schedule: Compact XCD-local tile schedule (``two_shot_compact`` only)
         inbox, staging, arrivals, calls, publish_tickets, strip_counters, partition_counters, rs_key:
             buffers and counters of matmul_reduce_scatter (counters only grow, so pass the workspace
             back in)
+        exit_arrivals, launch_params, generation: the two-shot matmul_all_reduce's exit-barrier counters,
+            tiles and grids, and call count; it also uses inbox and arrivals
 
         prepared: Whether workspace has been initialized for current operation
     """
@@ -47,17 +42,10 @@ class FusedWorkspace:
     dtype: Optional[torch.dtype] = None
     world_size: int = 1
     variant: str = ""
-    selector: Optional[object] = None
-    config: Optional[object] = None
-    launch_params: Optional[dict] = None
-    generation: int = 0
 
     # Temporary buffers (allocated as needed)
     aux_buffer: Optional[torch.Tensor] = None  # Generic buffer for intermediate results
     locks: Optional[torch.Tensor] = None  # Synchronization primitives
-    a_inbox: Optional[torch.Tensor] = None  # Receiver-side inbox/reduction buffer
-    completion_signals: Optional[torch.Tensor] = None  # Exit-barrier arrival counters
-    compact_xcd_schedule: Optional[object] = None  # Compact XCD-local two-shot schedule
 
     # matmul_reduce_scatter
     inbox: Optional[torch.Tensor] = None  # Symmetric bytes, two halves: every rank's partials of this rank's rows
@@ -68,6 +56,11 @@ class FusedWorkspace:
     strip_counters: Optional[torch.Tensor] = None
     partition_counters: Optional[torch.Tensor] = None
     rs_key: Optional[tuple] = None
+
+    # Two-shot matmul_all_reduce
+    exit_arrivals: Optional[torch.Tensor] = None  # Symmetric: Context.exit_barrier's two counters
+    launch_params: Optional[dict] = None  # Tiles and grids picked by the preamble
+    generation: int = 0  # Calls so far; the counters are compared against multiples of it
 
     # Copy-engine workspace
     completion_signals: Optional[torch.Tensor] = None  # (world_size,) sender-completion slots
@@ -121,16 +114,11 @@ class FusedWorkspace:
         """Free all allocated buffers."""
         self.aux_buffer = None
         self.locks = None
-        self.a_inbox = None
-        self.completion_signals = None
-        self.compact_xcd_schedule = None
-        self.selector = None
-        self.config = None
-        self.launch_params = None
-        self.generation = 0
         self.inbox = self.staging = self.arrivals = self.calls = self.publish_tickets = None
         self.strip_counters = self.partition_counters = None
         self.rs_key = None
+        self.exit_arrivals = self.launch_params = None
+        self.generation = 0
         self.completion_signals = None
         self.wave_tile_counts = None
         self.wave_transfer_offsets = None

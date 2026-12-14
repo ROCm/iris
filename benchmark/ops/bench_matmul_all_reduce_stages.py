@@ -5,7 +5,7 @@
 """
 Stage profiler for fused GEMM + All-Reduce.
 
-Sweeps all-reduce variants (two_shot → one_shot) across
+Sweeps optimization stages (atomic → two_shot → one_shot) across
 vLLM-shaped workloads (decode / hybrid / prefill) and compares
 against the unfused baseline (torch.mm + dist.all_reduce).
 
@@ -44,7 +44,7 @@ def unfused_mm_allreduce(state, ctx):
     state.exec(_run)
 
 
-# --- Fused GEMM+AR: sweep variant (tile config is chosen by the tritonBLAS selector) ---
+# --- Fused GEMM+AR: sweep variant × tile config ---
 
 
 @bench.register
@@ -53,19 +53,42 @@ def unfused_mm_allreduce(state, ctx):
 @bench.axis("N", [2880])
 @bench.axis("K", [4096])
 @bench.axis("dtype", [torch.float16])
-@bench.axis("variant", ["two_shot", "one_shot"])
+@bench.axis("variant", ["atomic", "two_shot", "one_shot"])
+@bench.axis("bm", [32, 64, 128])
+@bench.axis("bn", [64, 128])
 def fused_gemm_allreduce(state, ctx):
     M, N, K_global = state["M"], state["N"], state["K"]
     dtype = state["dtype"]
     variant = state["variant"]
+    bm, bn = state["bm"], state["bn"]
     K_local = K_global // ctx.get_num_ranks()
+
+    # The two-shot variants take their tiles from the tritonBLAS selector
+    if variant == "two_shot" and (bm, bn) != (32, 64):
+        state.skip("two_shot ignores bm and bn")
+        return
+
+    # Skip configs where block > problem size
+    if bm > M:
+        state.skip(f"bm={bm} > M={M}")
+        return
+    if bn > N:
+        state.skip(f"bn={bn} > N={N}")
+        return
 
     A = ctx.zeros((M, K_local), dtype=dtype)
     A.fill_(float(ctx.get_rank() + 1) * 0.01)
     B = torch.randn((K_local, N), device="cuda", dtype=dtype)
     C = ctx.zeros((M, N), dtype=dtype)
 
-    config = FusedConfig(all_reduce_variant=variant)
+    config = FusedConfig(
+        block_size_m=bm,
+        block_size_n=bn,
+        block_size_k=64,
+        group_size_m=4,
+        num_xcds=8,
+        all_reduce_variant=variant,
+    )
     workspace = matmul_all_reduce_preamble(ctx, C, A, B, config=config)
 
     state.set_flops(2 * M * N * K_local)
@@ -75,6 +98,11 @@ def fused_gemm_allreduce(state, ctx):
 
     def _preamble():
         C.zero_()
+        if workspace.locks is not None:
+            workspace.locks.zero_()
+        if workspace.aux_buffer is not None:
+            workspace.aux_buffer.zero_()
+        workspace.prepared = True
 
     state.exec(_run, preamble_fn=_preamble)
 

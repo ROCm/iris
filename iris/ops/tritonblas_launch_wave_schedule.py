@@ -309,7 +309,7 @@ class CompactXcdSchedule:
     num_tiles_n: int
     total_tiles: int
     launch_grid: int
-    sdma_wave_size: int
+    wave_size: int
     num_xcds: int
     programs_per_xcd: int
     slots_per_xcd: int
@@ -325,7 +325,7 @@ def build_compact_xcd_schedule(
     requested_num_sms: int,
     num_xcds: int,
 ) -> CompactXcdSchedule:
-    """Mirror TritonBLAS's full tile grid and partition it into SDMA-ready waves."""
+    """Mirror TritonBLAS's full tile grid and give each XCD's tiles dense slots, one wave of programs at a time."""
     total_tiles = num_tiles_m * num_tiles_n
     if total_tiles <= 0:
         raise ValueError("tile grid must be non-empty")
@@ -334,12 +334,11 @@ def build_compact_xcd_schedule(
     if num_xcds <= 0:
         raise ValueError("num_xcds must be positive")
 
-    # TritonBLAS launches one program per logical tile. SDMA readiness uses a
-    # separate, hardware-sized program wave so transfer can overlap later GEMM.
+    # TritonBLAS launches one program per logical tile; a wave is as many programs as run at once.
     launch_grid = total_tiles
-    sdma_wave_size = ceil_div(min(requested_num_sms, total_tiles), num_xcds) * num_xcds
-    programs_per_xcd = sdma_wave_size // num_xcds
-    num_waves = ceil_div(launch_grid, sdma_wave_size)
+    wave_size = ceil_div(min(requested_num_sms, total_tiles), num_xcds) * num_xcds
+    programs_per_xcd = wave_size // num_xcds
+    num_waves = ceil_div(launch_grid, wave_size)
     slots_per_xcd = num_waves * programs_per_xcd
     chunk_size = min(group_size_m * group_size_m, max(1, total_tiles // num_xcds))
     tiles: list[list[list[int]]] = [[[] for _ in range(num_waves)] for _ in range(num_xcds)]
@@ -351,7 +350,7 @@ def build_compact_xcd_schedule(
         first_tile = chiplet_transform_chunked(raw_pid, launch_grid, num_xcds, chunk_size)
         if first_tile >= total_tiles:
             continue
-        wave_id = raw_pid // sdma_wave_size
+        wave_id = raw_pid // wave_size
         program_in_wave = local_program % programs_per_xcd
         tiles[xcd_id][wave_id].append(first_tile)
         slots[xcd_id][wave_id].append(wave_id * programs_per_xcd + program_in_wave)
@@ -370,7 +369,7 @@ def build_compact_xcd_schedule(
         num_tiles_n=num_tiles_n,
         total_tiles=total_tiles,
         launch_grid=launch_grid,
-        sdma_wave_size=sdma_wave_size,
+        wave_size=wave_size,
         num_xcds=num_xcds,
         programs_per_xcd=programs_per_xcd,
         slots_per_xcd=slots_per_xcd,
