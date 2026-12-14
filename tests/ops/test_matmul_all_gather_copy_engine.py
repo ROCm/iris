@@ -54,6 +54,8 @@ def _make_selector(M_local, N, K, dtype, device):
         (1024, 2048, 1024),
         # M_local divisible by the selector's block_m at up to 8 ranks
         (1024, 256, 256),
+        # Spans several launch waves, so the GEMM signals more than one gate
+        (16384, 8192, 256),
     ],
 )
 @pytest.mark.parametrize("copy_engine_mode", ["host", "device"])
@@ -98,22 +100,30 @@ def test_matmul_all_gather_copy_engine(dtype, atol, rtol, M, N, K, copy_engine_m
     else:
         workspace = matmul_all_gather_host_copy_engine_preamble(shmem, A_local, B, trace=False, selector=selector)
 
-    shmem.barrier()
+    # Gates are cumulative across launches, so run twice and clear the output in between to check
+    # that the second launch waits for its own generation of tile signals.
+    for flag_iteration in range(2):
+        output.zero_()
+        torch.cuda.synchronize()
+        shmem.barrier()
 
-    if copy_engine_mode == "device":
-        matmul_all_gather_copy_engine(shmem, output, A_local, B, workspace=workspace)
-    else:
-        matmul_all_gather_host_copy_engine(shmem, output, A_local, B, workspace=workspace, trace=False)
+        if copy_engine_mode == "device":
+            matmul_all_gather_copy_engine(shmem, output, A_local, B, workspace=workspace, flag_iteration=flag_iteration)
+        else:
+            matmul_all_gather_host_copy_engine(
+                shmem, output, A_local, B, workspace=workspace, flag_iteration=flag_iteration, trace=False
+            )
 
-    torch.cuda.synchronize()
-    shmem.barrier()
+        torch.cuda.synchronize()
+        shmem.barrier()
 
-    max_diff = torch.abs(output - pytorch_output).max().item()
+        max_diff = torch.abs(output - pytorch_output).max().item()
 
-    assert torch.allclose(output, pytorch_output, atol=atol, rtol=rtol), (
-        f"Max difference: {max_diff}, expected < {atol}\n"
-        f"Rank {rank}: matmul_all_gather copy engine (mode={copy_engine_mode}) output doesn't match reference"
-    )
+        assert torch.allclose(output, pytorch_output, atol=atol, rtol=rtol), (
+            f"Max difference: {max_diff}, expected < {atol}\n"
+            f"Rank {rank}: matmul_all_gather copy engine (mode={copy_engine_mode}, launch={flag_iteration}) "
+            "output doesn't match reference"
+        )
 
     shmem.barrier()
     del output, B, A_local, workspace, shmem
