@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# iris-ci-isolate: checks heap offsets are symmetric across ranks, which only
+# holds when every rank starts from a fresh symmetric heap.
 
 """
 End-to-end test for imported external tensors with Iris operations.
