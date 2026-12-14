@@ -21,7 +21,6 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-import time
 
 from .workspace import FusedWorkspace
 
@@ -30,11 +29,6 @@ from tritonblas.config import EpilogueConfig
 from tritonblas.matmul import persistent_matmul_lt
 from tritonblas.matmul import _make_matmul_selector
 from .tritonblas_tile_schedule import build_launch_wave_signal_plan
-
-
-@triton.jit()
-def wait_cnt():
-    tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
 
 
 @triton.jit()
@@ -47,7 +41,6 @@ def _wait_completion_signals_kernel(
     src_rank = tl.program_id(0)
     if src_rank >= world_size or src_rank == cur_rank:
         return
-    # while tl.atomic_add(completion_signals + src_rank, 0, sem="acquire", scope="sys") < expected_value:
     while tl.load(completion_signals + src_rank, cache_modifier=".cv", volatile=True) < expected_value:
         pass
 
@@ -137,7 +130,6 @@ def matmul_all_gather_host_copy_engine(
     workspace: Optional[FusedWorkspace] = None,
     flag_iteration: int = 0,
     trace: bool = False,
-    verbose: bool = False,
 ) -> FusedWorkspace:
     """
     Fused matrix multiplication and all-gather using host-initiated SDMA with POLL packets.
@@ -203,9 +195,7 @@ def matmul_all_gather_host_copy_engine(
 
     # Warn about bias
     if bias is not None:
-        import warnings
-
-        warnings.warn("Bias is not yet supported in tritonBLAS integration. Consider adding bias manually after GEMM.")
+        shmem.warning("Bias is not yet supported in tritonBLAS integration. Consider adding bias manually after GEMM.")
 
     # Launch tritonBLAS GEMM, signalling each tile's gate from the epilogue
     persistent_matmul_lt(
@@ -225,19 +215,11 @@ def matmul_all_gather_host_copy_engine(
     # ═══════════════════════════════════════════════════════════════════════
     element_size = output_tensor.element_size()
 
-    if verbose and rank == 0:
-        shmem.info(
-            f"[Rank {rank}] Starting SDMA loop (launch-wave signal batches)... "
-            f"num_m_tiles={num_tiles_m}, num_tiles_n={num_tiles_n}, "
-            f"wave_size={signal_plan.num_cus}"
-        )
-        shmem.info(
-            f"[Rank {rank}] Will transfer in {len(signal_plan.batches)} batches "
-            f"across {sum(len(batch.rects) for batch in signal_plan.batches)} transfers"
-        )
-
-    sdma_start_time = time.perf_counter()
-    tile_transfer_count = 0
+    shmem.debug(
+        f"matmul_all_gather_host_copy_engine: {sum(len(batch.rects) for batch in signal_plan.batches)} transfers in "
+        f"{len(signal_plan.batches)} signal batches (num_tiles_m={num_tiles_m}, num_tiles_n={num_tiles_n}, "
+        f"wave_size={signal_plan.num_cus})"
+    )
 
     # Get block size from workspace selector
     block_size_m = workspace.selector.block_m
@@ -301,15 +283,6 @@ def matmul_all_gather_host_copy_engine(
                 async_op=True,
                 channel=0,
             )
-            tile_transfer_count += len(batch.rects)
-
-            if verbose and batch_id < 2 and remote_rank == (rank + 1) % world_size:
-                shmem.info(
-                    f"[Rank {rank}→{remote_rank}] Queued batch={batch_id} signal={batch.signal_id} "
-                    f"transfers={len(batch.rects)} tiles={batch.producers}"
-                )
-
-    sdma_end_post_time = time.perf_counter()
 
     if not async_op:
         _wait_completion_signals_kernel[(world_size,)](
@@ -318,16 +291,6 @@ def matmul_all_gather_host_copy_engine(
             rank,
             world_size,
         )
-        sdma_end_time = time.perf_counter()
         torch.cuda.synchronize()
-        if verbose and rank == 0:
-            post_ms = (sdma_end_post_time - sdma_start_time) * 1000.0
-            quiet_ms = (sdma_end_time - sdma_end_post_time) * 1000.0
-            total_ms = (sdma_end_time - sdma_start_time) * 1000.0
-            shmem.info(
-                f"[Rank {rank}] SDMA complete. "
-                f"Post: {post_ms:.2f}ms, Wait: {quiet_ms:.2f}ms, Total: {total_ms:.2f}ms, "
-                f"transfers={tile_transfer_count}"
-            )
 
     return workspace

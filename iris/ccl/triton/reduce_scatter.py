@@ -93,8 +93,8 @@ def persistent_reduce_scatter_two_shot(
         rm = tl.max_contiguous(tl.multiple_of(rm, BLOCK_SIZE_M), BLOCK_SIZE_M)
         rn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
-        input_offset = rm[:, None] * stride_in_m + rn[None, :] * stride_in_n
-        output_offset = rm[:, None] * stride_out_m + rn[None, :] * stride_out_n
+        input_offset = rm[:, None].to(tl.int64) * stride_in_m + rn[None, :] * stride_in_n
+        output_offset = rm[:, None].to(tl.int64) * stride_out_m + rn[None, :] * stride_out_n
 
         base_ptr = input_ptr + input_offset
         out_ptr = output_ptr + output_offset

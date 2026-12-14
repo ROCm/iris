@@ -144,13 +144,13 @@ def persistent_all_gather_gluon(
         mask = (row < M) & (col < N)
 
         # Single flat load of the entire tile
-        input_offsets = row * stride_in_m + col * stride_in_n
+        input_offsets = row.to(gl.int64) * stride_in_m + col * stride_in_n
         input_addr = input_ptr + input_offsets
         data = gl.load(input_addr, mask=mask, other=0.0)
 
         # Output: this rank's data goes to output[group_rank * M + row, col]
         output_row = group_rank * M + row
-        output_offsets = output_row * stride_out_m + col * stride_out_n
+        output_offsets = output_row.to(gl.int64) * stride_out_m + col * stride_out_n
         output_ptrs = output_ptr + output_offsets
 
         # Traffic-shaped stores to all ranks: stagger write order per rank

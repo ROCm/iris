@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+
+name: Iris Multi-node Tests
+
+# The RDMA paths -- RCCL GIN and wide EP across nodes -- on 2 nodes x 8 GPUs
+# linked by RDMA NICs. The single-node runners have no RDMA NIC, so there these
+# tests skip (tests/unittests/test_rccl_gin_provider.py) or never run
+# (examples/35_wide_ep_rccl_gin).
+#
+# Runs on the cluster runner (see .github/scripts/cluster/launch.sh): the
+# runner's .env holds the scheduler settings and the site's RCCL/RDMA settings
+# (IRIS_CLUSTER_ENV), which .github/scripts/run_multinode_tests.sh relies on.
+# The cluster is shared, so it runs only when the RDMA code, its tests, the
+# image or this job's files change, on pull requests and on pushes to main
+# alike. To run it on a pull request that changes none of them, add the
+# `multinode-ci` label (anyone with triage access can).
+
+on:
+  push:
+    branches: [ main ]
+    # Keep in sync with PATHS in the gate job below.
+    paths:
+      - "iris/rdma/**"
+      - "iris/csrc/rccl_gin/**"
+      - "iris/experimental/rccl_gin.py"
+      - "iris/experimental/wide_ep.py"
+      - "tests/unittests/test_rccl_gin_provider.py"
+      - "tests/run_tests_distributed.py"
+      - "examples/35_wide_ep_rccl_gin/**"
+      - "apptainer/iris.def"
+      - "docker/Dockerfile.cluster"
+      - ".github/scripts/install_rocshmem.sh"
+      - ".github/scripts/cluster/**"
+      - ".github/scripts/run_multinode_tests.sh"
+      - ".github/workflows/iris-multinode.yml"
+  # Every pull request, and adding a label, start the workflow; the gate job
+  # below decides whether the cluster job runs. A paths filter here would stop
+  # the label from ever starting it.
+  pull_request:
+    branches: [ main ]
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Decide whether to run
+    # Only our label: other labels (e.g. the auto-labeller's, on every new PR)
+    # must not start a second run.
+    if: github.event.action != 'labeled' || github.event.label.name == 'multinode-ci'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Changed paths, or the multinode-ci label
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'multinode-ci') }}
+        run: |
+          # Keep in sync with on.push.paths above (here * also matches "/").
+          PATHS=(
+            "iris/rdma/*"
+            "iris/csrc/rccl_gin/*"
+            "iris/experimental/rccl_gin.py"
+            "iris/experimental/wide_ep.py"
+            "tests/unittests/test_rccl_gin_provider.py"
+            "tests/run_tests_distributed.py"
+            "examples/35_wide_ep_rccl_gin/*"
+            "apptainer/iris.def"
+            "docker/Dockerfile.cluster"
+            ".github/scripts/install_rocshmem.sh"
+            ".github/scripts/cluster/*"
+            ".github/scripts/run_multinode_tests.sh"
+            ".github/workflows/iris-multinode.yml"
+          )
+          decide() {
+            # Pushes to main are filtered by on.push.paths; dispatch always runs.
+            if [ -z "$PR" ]; then echo "not a pull request"; return 0; fi
+            if [ "$LABELLED" = true ]; then echo "labelled multinode-ci"; return 0; fi
+            local f p
+            while IFS= read -r f; do
+              for p in "${PATHS[@]}"; do
+                # shellcheck disable=SC2053 # $p is a glob pattern
+                if [[ "$f" == $p ]]; then echo "changes $f"; return 0; fi
+              done
+            done < <(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')
+            echo "changes none of the multi-node paths, and is not labelled multinode-ci"
+            return 1
+          }
+          if decide; then echo "run=true" >> "$GITHUB_OUTPUT"; else echo "run=false" >> "$GITHUB_OUTPUT"; fi
+
+  multinode:
+    name: RCCL GIN + wide EP (2 nodes x 8 GPUs)
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: [self-hosted, mi355x-slurm]
+    # Includes waiting for 2 nodes, and building the image if it is new.
+    timeout-minutes: 165
+    # A newer push to the same PR replaces its queued or running predecessor.
+    # On the job, not the workflow, so a run the gate skips cancels nothing.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run on 2 nodes
+        # exec: a cancelled workflow signals this step's shell, which must be
+        # launch.sh itself for it to cancel its Slurm job.
+        run: exec bash .github/scripts/cluster/launch.sh 2 0:45:00 bash .github/scripts/run_multinode_tests.sh

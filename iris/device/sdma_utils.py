@@ -35,6 +35,27 @@ def bind_sdma_ep():
     return sdma_ep
 
 
+def queue_ctx_size():
+    """Columns per destination rank in the copy-engine context tensor (``Iris.get_copy_engine_ctx()``).
+
+    rocm-xio's device context (queue_buf, rptr, wptr, doorbell, cached_wptr, committed_wptr) followed by one
+    Iris-owned slot caching the last observed HW read index (see ``can_write_up_to``).
+    """
+    return bind_sdma_ep().QUEUE_DEVICE_CTX_SIZE + 1
+
+
+@triton.jit
+def queue_ctx(copy_engine_ctx, to_rank):
+    """Row of the copy-engine context tensor that describes this rank's queue to ``to_rank``."""
+    return copy_engine_ctx + (sdma_ep.QUEUE_DEVICE_CTX_SIZE + 1) * to_rank
+
+
+@triton.jit
+def cached_read_index_slot(queue_ctx_row):
+    """Pointer to the cached HW read index of the queue described by ``queue_ctx_row``."""
+    return (queue_ctx_row + sdma_ep.QUEUE_DEVICE_CTX_SIZE).to(tl.pointer_type(tl.uint64))
+
+
 @triton.jit
 def wrap_into_ring(index: tl.uint64):
     queue_size_u32 = sdma_ep.SDMA_QUEUE_SIZE
@@ -43,124 +64,67 @@ def wrap_into_ring(index: tl.uint64):
 
 
 @triton.jit
-def can_write_up_to(rptr, up_to_index: tl.uint64):
-    """Check if there's space to write up to the given index in the ring buffer."""
-    hw_read_ptr = tl.load(rptr, cache_modifier=".cv", volatile=True)
-    return (up_to_index - hw_read_ptr) < sdma_ep.SDMA_QUEUE_SIZE
+def can_write_up_to(rptr, up_to_index: tl.uint64, cached_rptr: tl.pointer_type(tl.uint64)):
+    """Check if there's space to write up to the given index in the ring buffer.
+
+    Like SdmaQueueHandle::CanWriteUpto in rocm-xio: checks against the cached read index first and reads the HW
+    read pointer, an uncached round trip of ~1.8 us, only when the cached value says the ring is full; the fresh
+    value is then written back. The HW read index only grows, so any cached value (stale, or written by another
+    workgroup) is a lower bound and the fast path never reports space that does not exist.
+    """
+    read_index = tl.load(cached_rptr)
+    if (up_to_index - read_index) >= sdma_ep.SDMA_QUEUE_SIZE:
+        read_index = tl.load(rptr, cache_modifier=".cv", volatile=True)
+        tl.store(cached_rptr, read_index)
+    return (up_to_index - read_index) < sdma_ep.SDMA_QUEUE_SIZE
 
 
 @triton.jit
 def acquire(
-    queue_ptr_u32,
     read_ptr,
-    write_ptr,
-    doorbell_ptr,
     cached_write_ptr: tl.pointer_type(tl.uint64),
-    committed_write_ptr,
     command_in_bytes: tl.uint64,
+    cached_rptr: tl.pointer_type(tl.uint64),
 ):
     """
-    Reserve space in the SDMA queue.
-    Returns (base_index, offset) where:
-      - base_index: the index where the packet should be written (cur_index initially)
-      - offset: padding bytes added for wraparound (0 if no wraparound)
+    Reserve ``command_in_bytes`` in the SDMA queue with a compare-and-swap on ``cached_write_ptr``.
+
+    Returns the ring index (in bytes) where the command starts. The command may straddle the end of the
+    ring; the packet writers wrap every dword (see ``_store_packet``), so no NOP padding is needed.
+    ``cached_rptr`` is the queue's cached read index (``cached_read_index_slot``).
 
     Based on ReserveQueueSpace from anvil_device.hpp.
     """
-    queue_size_u32 = sdma_ep.SDMA_QUEUE_SIZE
-    queue_size_in_bytes = queue_size_u32.to(tl.uint64)
-
-    base_u32 = 0
-    base = (base_u32).to(tl.uint64)
-    offset_u32 = 0
-    offset = (offset_u32).to(tl.uint64)
-
+    base = tl.zeros([], dtype=tl.uint64)
     stop_loop = False
     while not stop_loop:
-        cur_index = tl.load(cached_write_ptr, volatile=True)
-        offset = (offset_u32).to(tl.uint64)
-
-        # Calculate current position in ring buffer
-        cur_ring_pos = wrap_into_ring(cur_index)
-
-        # Check if we need to wrap around
-        if (cur_ring_pos + command_in_bytes) > queue_size_in_bytes:
-            # Need to pad to end of ring before wrap around
-            offset = queue_size_in_bytes - cur_ring_pos
-
-        # Calculate new index including any wraparound padding
-        new_index = cur_index + command_in_bytes + offset
-        base = cur_index
-
-        # Check if queue has space
-        if can_write_up_to(read_ptr, new_index):
-            # Try to atomically claim this space
-            if tl.atomic_cas(cached_write_ptr, cur_index, new_index, sem="relaxed", scope="gpu") == cur_index:
+        base = tl.load(cached_write_ptr, volatile=True)
+        new_index = base + command_in_bytes
+        if can_write_up_to(read_ptr, new_index, cached_rptr):
+            if tl.atomic_cas(cached_write_ptr, base, new_index, sem="relaxed", scope="gpu") == base:
                 stop_loop = True
-    return base, offset
+    return base
 
 
-# acquire function using atomic_add instead of atomic_cas
 @triton.jit
 def acquire_fadd(
-    queue_ptr_u32,
     read_ptr,
-    write_ptr,
-    doorbell_ptr,
     cached_write_ptr: tl.pointer_type(tl.uint64),
-    committed_write_ptr,
     command_in_bytes: tl.uint64,
+    cached_rptr: tl.pointer_type(tl.uint64),
 ):
     """
-    Reserve space in the SDMA queue using atomic_add.
-    Returns (base_index, 0) where base_index is where the packet should be written.
+    Reserve ``command_in_bytes`` in the SDMA queue with an atomic add on ``cached_write_ptr``.
 
-    Uses atomic_add instead of CAS. Immediately acquires space, and if wraparound
-    is detected, places padding NOP packet, submits it, and tries again.
-    Always returns a non-wrapping allocation.
+    Returns the ring index (in bytes) where the command starts, after waiting until the hardware has consumed
+    enough of the ring to make room. The command may straddle the end of the ring; the packet writers wrap
+    every dword (see ``_store_packet``), so no NOP padding is needed. ``cached_rptr`` is the queue's cached
+    read index (``cached_read_index_slot``).
     """
-    queue_size_u32 = sdma_ep.SDMA_QUEUE_SIZE
-    queue_size_in_bytes = queue_size_u32.to(tl.uint64)
-
-    stop_loop = False
-    base_u32 = 0
-    base = (base_u32).to(tl.uint64)
-    offset_u32 = 0
-    offset = (offset_u32).to(tl.uint64)
-
-    while not stop_loop:
-        # Atomically acquire space for the command
-        base = tl.atomic_add(cached_write_ptr, command_in_bytes, sem="relaxed", scope="gpu")
-        end_index = base + command_in_bytes
-        # Calculate current position in ring buffer
-        cur_ring_pos = wrap_into_ring(base)
-
-        # Block until there is space in the queue to write the command
-        while not can_write_up_to(read_ptr, end_index):
-            pass
-
-        # Check if we need to wrap around
-        if (cur_ring_pos + command_in_bytes) > queue_size_in_bytes:
-            # Wrap detected - need to pad to end of ring
-            padding_bytes = queue_size_in_bytes - cur_ring_pos
-
-            # Place NOP packet at end of ring
-            place_nop_packet(queue_ptr_u32, base, padding_bytes)
-
-            # Place remaining NOP padding at the beginning of the ring.
-            remaining_padding_bytes = command_in_bytes - padding_bytes
-            place_nop_packet(queue_ptr_u32, base + padding_bytes, remaining_padding_bytes)
-
-            # Submit the padding - update committed write pointer
-            # This allows other threads to proceed past this padding
-            submit(write_ptr, doorbell_ptr, committed_write_ptr, base, end_index)
-
-            # Continue loop to acquire space for the actual command (will be at ring start)
-        else:
-            # No wrap - this allocation is good
-            stop_loop = True
-
-    return base, offset
+    base = tl.atomic_add(cached_write_ptr, command_in_bytes, sem="relaxed", scope="gpu")
+    while not can_write_up_to(read_ptr, base + command_in_bytes, cached_rptr):
+        pass
+    return base
 
 
 @triton.jit
@@ -210,33 +174,65 @@ def quiet(read_ptr, cached_write_ptr: tl.pointer_type(tl.uint64)):
 def place_nop_packet(queue_ptr_u32, offset_bytes: tl.uint64, padding_bytes):
     """Place a NOP (no operation) packet for ring buffer padding."""
     num_padding_dwords = (padding_bytes // 4).to(tl.int32)
-    offset_ring_pos = wrap_into_ring(offset_bytes)
-    offset_in_dwords = (offset_ring_pos // 4).to(tl.int32)
     for i in range(num_padding_dwords):
         if i == 0:
-            tl.store(queue_ptr_u32 + offset_in_dwords, ((num_padding_dwords - 1) & 0xFFFF) << 16, cache_modifier=".wt")
+            value = ((num_padding_dwords - 1) & 0xFFFF) << 16
         else:
-            tl.store(queue_ptr_u32 + offset_in_dwords + i, 0, cache_modifier=".wt")
+            value = 0
+        tl.store(queue_ptr_u32 + _ring_dword(offset_bytes, i), value, cache_modifier=".wt")
+
+
+# Packets are assembled in a register tensor (one dword per element) and written with a single vector store.
+# A `.wt` store is lowered to a volatile store, and the AMDGPU backend waits for every volatile access to complete
+# (s_waitcnt vmcnt(0)) before issuing the next one, so per-dword scalar stores serialize into one round trip to the
+# uncached ring each (~6.7 us for a 112-byte copy + atomic). submit() still waits for the packet to land before it
+# bumps the write pointer. Packet tensors are the smallest power of 2 that holds the packet (Triton tensor shapes
+# must be powers of 2); _store_packet masks off the extra elements. Dwords that are never set stay 0.
+@triton.jit
+def _packet_dword(pkt, idx, i: tl.constexpr, value):
+    """Set dword ``i`` of the packet tensor ``pkt`` to ``value``."""
+    return tl.where(idx == i, value, pkt).to(tl.uint32)
+
+
+@triton.jit
+def _ring_dword(offset_bytes: tl.uint64, i):
+    """Ring position (in dwords) of dword ``i`` of a command placed at queue index ``offset_bytes``.
+
+    Wraps every dword, so a command may straddle the end of the ring: the copy engine fetches the ring modulo
+    its size, like it does for the amdgpu kernel driver, which never pads at the wrap either.
+    """
+    ring_dwords_u32 = sdma_ep.SDMA_QUEUE_SIZE // 4
+    ring_dwords = ring_dwords_u32.to(tl.uint64)
+    return (wrap_into_ring(offset_bytes) // 4 + i) % ring_dwords
+
+
+@triton.jit
+def _store_packet(queue_ptr_u32, offset_bytes: tl.uint64, pkt, idx, num_dwords: tl.constexpr):
+    """Write the first ``num_dwords`` dwords of ``pkt`` to the ring at ``offset_bytes``, wrapping at its end."""
+    tl.store(queue_ptr_u32 + _ring_dword(offset_bytes, idx), pkt, mask=idx < num_dwords, cache_modifier=".wt")
 
 
 @triton.jit
 def place_copy_packet(queue_ptr_u32, offset_bytes: tl.uint64, size_bytes: tl.uint32, src_ptr_val, dst_ptr_val):
     """Place a SDMA_PKT_COPY_LINEAR packet for 1D linear memory copy."""
-    slot_ptr_u32 = queue_ptr_u32 + (wrap_into_ring(offset_bytes) // 4)
+    idx = tl.arange(0, 8)
+    pkt = tl.zeros([8], dtype=tl.uint32)
     # offset 0: op + sub_op
-    tl.store(slot_ptr_u32 + 0, 1, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 0, 1)
     # offset 1: count
-    tl.store(slot_ptr_u32 + 1, size_bytes - 1, cache_modifier=".wt")
-    # offset 2: parameters
-    tl.store(slot_ptr_u32 + 2, 0, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 1, size_bytes - 1)
+    # offset 2: parameters (left 0)
     # offset 3: src address 31:0
-    tl.store(slot_ptr_u32 + 3, src_ptr_val.to(tl.uint32), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 3, src_ptr_val.to(tl.uint32))
     # offset 4: src address 63:32
-    tl.store(slot_ptr_u32 + 4, (src_ptr_val >> 32).to(tl.uint32), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 4, (src_ptr_val >> 32).to(tl.uint32))
     # offset 5: dst address 31:0
-    tl.store(slot_ptr_u32 + 5, dst_ptr_val.to(tl.uint32), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 5, dst_ptr_val.to(tl.uint32))
     # offset 6: dst address 63:32
-    tl.store(slot_ptr_u32 + 6, (dst_ptr_val >> 32).to(tl.uint32), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 6, (dst_ptr_val >> 32).to(tl.uint32))
+
+    # Write all 7 dwords with one store
+    _store_packet(queue_ptr_u32, offset_bytes, pkt, idx, 7)
 
 
 @triton.jit
@@ -245,7 +241,7 @@ def copy_linear(copy_engine_ctx, to_rank, src, dst, nbytes):
     Queue one COPY_LINEAR of ``nbytes`` from address ``src`` to address ``dst`` on this rank's
     device-initiated queue to ``to_rank``. ``nbytes`` is at most 1 GiB (a 30-bit count on SDMA 4.4).
     """
-    handle = copy_engine_ctx + sdma_ep.QUEUE_DEVICE_CTX_SIZE * to_rank
+    handle = queue_ctx(copy_engine_ctx, to_rank)
     queue_ptr_u32 = tl.load(handle + 0).to(tl.pointer_type(tl.uint32))
     read_ptr = tl.load(handle + 1).to(tl.pointer_type(tl.uint64))
     write_ptr = tl.load(handle + 2).to(tl.pointer_type(tl.uint64))
@@ -254,18 +250,9 @@ def copy_linear(copy_engine_ctx, to_rank, src, dst, nbytes):
     committed_write_ptr = tl.load(handle + 5).to(tl.pointer_type(tl.uint64))
 
     command_in_bytes = sdma_ep.COPY_LINEAR_COMMAND_BYTES
-    base, offset = acquire_fadd(
-        queue_ptr_u32,
-        read_ptr,
-        write_ptr,
-        doorbell_ptr,
-        cached_write_ptr,
-        committed_write_ptr,
-        command_in_bytes,
-    )
-    place_nop_packet(queue_ptr_u32, base, offset)
-    place_copy_packet(queue_ptr_u32, base + offset, nbytes.to(tl.uint32), src, dst)
-    submit(write_ptr, doorbell_ptr, committed_write_ptr, base, base + offset + command_in_bytes)
+    base = acquire_fadd(read_ptr, cached_write_ptr, command_in_bytes, cached_read_index_slot(handle))
+    place_copy_packet(queue_ptr_u32, base, nbytes.to(tl.uint32), src, dst)
+    submit(write_ptr, doorbell_ptr, committed_write_ptr, base, base + command_in_bytes)
 
 
 # atomic op codes and operation
@@ -296,32 +283,31 @@ def place_atomic_packet(
         8: atomic compare-and-swap (32/64-bit with/without return)
     Flags are encoded via IS_64_BIT (bit 5) and RETURN (bit 6).
     """
-    slot_ptr_u32 = queue_ptr_u32 + (wrap_into_ring(offset_bytes) // 4)
     if IS_64_BIT:
         OP = OP | (0x1 << 5)
     if not RETURN:
         OP = OP | (0x1 << 6)
-    tl.store(slot_ptr_u32 + 0, ((OP & 0x7F) << 25) | (0xA & 0xFF), cache_modifier=".wt")
+    idx = tl.arange(0, 8)
+    pkt = tl.zeros([8], dtype=tl.uint32)
+    pkt = _packet_dword(pkt, idx, 0, ((OP & 0x7F) << 25) | (0xA & 0xFF))
     # offset 1: dst address 31:0
-    tl.store(slot_ptr_u32 + 1, dst_ptr_val.to(tl.uint32), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 1, dst_ptr_val.to(tl.uint32))
     # offset 2: dst address 63:32
-    tl.store(slot_ptr_u32 + 2, (dst_ptr_val >> 32).to(tl.uint32), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 2, (dst_ptr_val >> 32).to(tl.uint32))
     # offset 3: src data 31:0
-    tl.store(slot_ptr_u32 + 3, src_data, cache_modifier=".wt")
-    # offset 4: src data 63:32
+    pkt = _packet_dword(pkt, idx, 3, src_data)
+    # offset 4: src data 63:32 (left 0 for 32-bit)
     if IS_64_BIT:
-        tl.store(slot_ptr_u32 + 4, (tl.cast(src_data, tl.uint64) >> 32).to(tl.uint32), cache_modifier=".wt")
-    else:
-        tl.store(slot_ptr_u32 + 4, 0, cache_modifier=".wt")
+        pkt = _packet_dword(pkt, idx, 4, (tl.cast(src_data, tl.uint64) >> 32).to(tl.uint32))
     # offset 5: compare data 31:0
-    tl.store(slot_ptr_u32 + 5, comp_data, cache_modifier=".wt")
-    # offset 6: compare data 63:32
+    pkt = _packet_dword(pkt, idx, 5, comp_data)
+    # offset 6: compare data 63:32 (left 0 for 32-bit)
     if IS_64_BIT:
-        tl.store(slot_ptr_u32 + 6, (comp_data >> 32), cache_modifier=".wt")
-    else:
-        tl.store(slot_ptr_u32 + 6, 0, cache_modifier=".wt")
-    # offset 7: loop timer + loop interval
-    tl.store(slot_ptr_u32 + 7, 0, cache_modifier=".wt")
+        pkt = _packet_dword(pkt, idx, 6, comp_data >> 32)
+    # offset 7: loop timer + loop interval (left 0)
+
+    # Write all 8 dwords with one store
+    _store_packet(queue_ptr_u32, offset_bytes, pkt, idx, 8)
 
 
 @triton.jit
@@ -360,16 +346,20 @@ def place_poll_regmem_packet(
 
     Polls memory location until (value >= expected_value).
     """
-    slot_ptr_u32 = queue_ptr_u32 + (wrap_into_ring(offset_bytes) // 4)
     header = ((1 & 0x1) << 31) | ((5 & 0x7) << 28) | (8 & 0xFF)
     dw5 = ((retry_count & 0xFFF) << 16) | (interval & 0xFFFF)
 
-    tl.store(slot_ptr_u32 + 0, header, cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 1, flag_ptr_val.to(tl.uint32), cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 2, (flag_ptr_val.to(tl.uint64) >> 32).to(tl.uint32), cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 3, tl.cast(expected_value, tl.uint32), cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 4, 0xFFFFFFFF, cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 5, dw5, cache_modifier=".wt")
+    idx = tl.arange(0, 8)
+    pkt = tl.zeros([8], dtype=tl.uint32)
+    pkt = _packet_dword(pkt, idx, 0, header)
+    pkt = _packet_dword(pkt, idx, 1, flag_ptr_val.to(tl.uint32))
+    pkt = _packet_dword(pkt, idx, 2, (flag_ptr_val.to(tl.uint64) >> 32).to(tl.uint32))
+    pkt = _packet_dword(pkt, idx, 3, tl.cast(expected_value, tl.uint32))
+    pkt = _packet_dword(pkt, idx, 4, 0xFFFFFFFF)
+    pkt = _packet_dword(pkt, idx, 5, dw5)
+
+    # Write all 6 dwords with one store
+    _store_packet(queue_ptr_u32, offset_bytes, pkt, idx, 6)
 
 
 @triton.jit
@@ -406,57 +396,54 @@ def place_sub_window_copy_packet(
         dst_x: Destination X offset in bytes
         dst_y: Destination Y offset in rows
     """
-    slot_ptr_u32 = queue_ptr_u32 + (wrap_into_ring(offset_bytes) // 4)
+    idx = tl.arange(0, 32)
+    pkt = tl.zeros([32], dtype=tl.uint32)
 
     # DW 0: Header (op=1, sub_op=0x24)
     # op[7:0] = 1 (SDMA_OP_COPY), sub_op[15:8] = 0x24 (SDMA_SUBOP_COPY_LINEAR_SUB_WINDOW)
-    tl.store(slot_ptr_u32 + 0, ((0x24 & 0xFF) << 8) | (0x1 & 0xFF), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 0, ((0x24 & 0xFF) << 8) | (0x1 & 0xFF))
 
     # DW 1-2: Source base address
-    tl.store(slot_ptr_u32 + 1, src_ptr_val.to(tl.uint32), cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 2, (src_ptr_val >> 32).to(tl.uint32), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 1, src_ptr_val.to(tl.uint32))
+    pkt = _packet_dword(pkt, idx, 2, (src_ptr_val >> 32).to(tl.uint32))
 
     # DW 3: Source X offset (bytes)
-    tl.store(slot_ptr_u32 + 3, src_x, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 3, src_x)
 
     # DW 4: Source Y offset (rows)
-    tl.store(slot_ptr_u32 + 4, src_y, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 4, src_y)
 
-    # DW 5: Source Z offset (0 for 2D)
-    tl.store(slot_ptr_u32 + 5, 0, cache_modifier=".wt")
+    # DW 5: Source Z offset (left 0 for 2D)
 
     # DW 6: Source pitch (1-based, so subtract 1)
-    tl.store(slot_ptr_u32 + 6, src_buffer_pitch - 1, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 6, src_buffer_pitch - 1)
 
-    # DW 7-8: Source slice pitch (1-based, 0 means slice_pitch of 1, for 2D)
-    tl.store(slot_ptr_u32 + 7, 0, cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 8, 0, cache_modifier=".wt")
+    # DW 7-8: Source slice pitch (1-based, 0 means slice_pitch of 1; left 0 for 2D)
 
     # DW 9-10: Destination base address
-    tl.store(slot_ptr_u32 + 9, dst_ptr_val.to(tl.uint32), cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 10, (dst_ptr_val >> 32).to(tl.uint32), cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 9, dst_ptr_val.to(tl.uint32))
+    pkt = _packet_dword(pkt, idx, 10, (dst_ptr_val >> 32).to(tl.uint32))
 
     # DW 11: Destination X offset (bytes)
-    tl.store(slot_ptr_u32 + 11, dst_x, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 11, dst_x)
 
     # DW 12: Destination Y offset (rows)
-    tl.store(slot_ptr_u32 + 12, dst_y, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 12, dst_y)
 
-    # DW 13: Destination Z offset (0 for 2D)
-    tl.store(slot_ptr_u32 + 13, 0, cache_modifier=".wt")
+    # DW 13: Destination Z offset (left 0 for 2D)
 
     # DW 14: Destination pitch (1-based, so subtract 1)
-    tl.store(slot_ptr_u32 + 14, dst_buffer_pitch - 1, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 14, dst_buffer_pitch - 1)
 
-    # DW 15-16: Destination slice pitch (1-based, 0 means slice_pitch of 1, for 2D)
-    tl.store(slot_ptr_u32 + 15, 0, cache_modifier=".wt")
-    tl.store(slot_ptr_u32 + 16, 0, cache_modifier=".wt")
+    # DW 15-16: Destination slice pitch (1-based, 0 means slice_pitch of 1; left 0 for 2D)
 
     # DW 17: Rectangle X (width in bytes, 1-based)
-    tl.store(slot_ptr_u32 + 17, tile_width - 1, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 17, tile_width - 1)
 
     # DW 18: Rectangle Y (height in rows, 1-based)
-    tl.store(slot_ptr_u32 + 18, tile_height - 1, cache_modifier=".wt")
+    pkt = _packet_dword(pkt, idx, 18, tile_height - 1)
 
-    # DW 19: Rectangle Z (depth, 1-based, 0 for 2D means depth of 1)
-    tl.store(slot_ptr_u32 + 19, 0, cache_modifier=".wt")
+    # DW 19: Rectangle Z (depth, 1-based, 0 means depth of 1; left 0 for 2D)
+
+    # Write all 20 dwords with one store
+    _store_packet(queue_ptr_u32, offset_bytes, pkt, idx, 20)
