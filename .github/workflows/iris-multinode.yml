@@ -102,8 +102,10 @@ jobs:
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: [self-hosted, mi355x-slurm]
-    # Includes waiting for 2 nodes, and building the image if it is new.
-    timeout-minutes: 165
+    # Includes waiting for 2 nodes, which can take hours when other long jobs
+    # hold the CI's node cap (see iris-performance-regression-test.yml), and
+    # building the image if it is new.
+    timeout-minutes: 480
     # A newer push to the same PR replaces its queued or running predecessor.
     # On the job, not the workflow, so a run the gate skips cancels nothing.
     concurrency:
