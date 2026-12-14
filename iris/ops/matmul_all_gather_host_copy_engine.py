@@ -42,7 +42,6 @@ def _wait_completion_signals_kernel(
     src_rank = tl.program_id(0)
     if src_rank >= world_size or src_rank == cur_rank:
         return
-    # while tl.atomic_add(completion_signals + src_rank, 0, sem="acquire", scope="sys") < expected_value:
     while tl.load(completion_signals + src_rank, cache_modifier=".cv", volatile=True) < expected_value:
         pass
 
