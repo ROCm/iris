@@ -10,6 +10,23 @@ import iris.bench as bench
 from iris.ccl import Config
 from benchmark.ccl._common import DTYPES, M_VALUES, N_VALUES, NUM_RANKS, is_fp8, torch_tensor
 
+# The symmetric heap never frees, and every variant and comm_sms point of a shape would
+# otherwise allocate its own pair: the sweep multiplies heap use by its length. Points of
+# one shape run back to back, so they share the last pair allocated.
+_iris_buffers = {}
+
+
+def _iris_buffers_for(ctx, M, N, dtype):
+    key = (M, N, dtype)
+    if key not in _iris_buffers:
+        _iris_buffers.clear()
+        world_size = ctx.get_num_ranks()
+        _iris_buffers[key] = (
+            ctx.zeros((M, N), dtype=dtype),
+            ctx.zeros((world_size * M, N), dtype=dtype),
+        )
+    return _iris_buffers[key]
+
 
 @bench.register
 @bench.axis("num_ranks", NUM_RANKS)
@@ -61,8 +78,7 @@ def all_gather(state, ctx):
     else:
         config = Config(comm_sms=comm_sms)
 
-    inp = ctx.zeros((M, N), dtype=dtype)
-    out = ctx.zeros((world_size * M, N), dtype=dtype)
+    inp, out = _iris_buffers_for(ctx, M, N, dtype)
     inp.fill_(float(ctx.get_rank() + 1))
 
     state.exec(

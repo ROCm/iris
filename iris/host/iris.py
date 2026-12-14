@@ -38,9 +38,13 @@ Example (Object-Oriented DeviceContext API):
     >>>     data = device_ctx.load(buffer, from_rank=remote_rank)
 """
 
+import numbers
 import os
 
 from iris.host.distributed.helpers import (
+    rank_gpu_ordinals,
+    require_process_group_device,
+    distributed_allgather,
     init_distributed,
     distributed_barrier,
     distributed_device_barrier,
@@ -56,7 +60,6 @@ from iris.host.platform.hip import (
 from iris.host.memory.symmetric_heap import SymmetricHeap
 from iris.host import queue_ledger
 import numpy as np
-from typing import Any
 import torch
 import logging
 
@@ -72,7 +75,56 @@ from iris.mem.triton.tracing import Tracing as DeviceTracing  # noqa: F401
 from iris.host.memory import tensors as tensor_creation
 from iris.host.platform.utils import is_simulation_env
 
-_SUPPORTED_ENGINES = frozenset({"sdma"})
+_SUPPORTED_ENGINES = frozenset({"sdma", "rdma"})
+
+
+def _resolve_gpu_id(device, cur_rank, num_gpus):
+    """The GPU index a rank uses: ``device`` if given, else ``cur_rank % num_gpus``."""
+    if device is None:
+        return cur_rank % num_gpus
+    if isinstance(device, bool):
+        raise TypeError(f"device must be a GPU index, str or torch.device, got {device!r}")
+    if isinstance(device, numbers.Integral):
+        device = int(device)
+    else:
+        device = torch.device(device)
+        if device.type != "cuda":
+            raise ValueError(f"Iris needs a GPU device, got {device}")
+        device = torch.cuda.current_device() if device.index is None else device.index
+    if not 0 <= device < num_gpus:
+        raise ValueError(f"GPU {device} is not one of the {num_gpus} visible GPUs")
+    return device
+
+
+def _require_sdma_visibility(rank_gpus):
+    """Collective: raise on every rank if any rank cannot see every rank's GPU, so no rank is left waiting."""
+    error = None
+    if any(gpu is None for gpu in rank_gpus):
+        error = (
+            "every rank's GPU must be on one host and visible to every process. The SDMA copy engine does not "
+            'reach GPUs on other hosts; drop "sdma" from engines for multi-host jobs.'
+        )
+    failed = distributed_allgather(np.array([error is not None], dtype=np.int64)).reshape(-1).nonzero()[0]
+    if len(failed):
+        raise ValueError(
+            f'engines=("sdma",) cannot run on ranks {failed.tolist()}: '
+            + (error or "see the error those ranks report.")
+        )
+
+
+def _internal_reservation_sizes(num_ranks: int, sdma_enabled: bool) -> list:
+    """Byte sizes of the heap allocations Iris makes for its own control state, one entry per
+    allocation, so the symmetric heap can reserve exactly that much on top of the caller's heap_size
+    and keep heap_size fully usable. Each entry is reserved rounded up to the allocator's allocation
+    unit independently (summing first and rounding once would under-reserve by up to a unit per
+    allocation). Keep in sync with the ``mark_internal()`` allocations in ``Iris.__init__``:
+    ``_device_barrier_flags`` (always) and the ``_sdma_all_gather_counters`` heap tensor (SDMA only).
+    """
+    sizes = [num_ranks * num_ranks * torch.int32.itemsize]  # _device_barrier_flags: int32[R, R]
+    if sdma_enabled:
+        # all_gather(engine="sdma") arrival counters: the heap-resident int64[R] (one per source rank)
+        sizes.append(num_ranks * torch.int64.itemsize)
+    return sizes
 
 
 class Iris:
@@ -87,7 +139,21 @@ class Iris:
         allocator_type (str): Type of allocator to use. Options: "torch" (default), "vmem"
         engines (str or tuple of str, optional): Engine name or names to set up. Use
             ``("sdma",)`` for host- and device-initiated SDMA operations (needs
-            ``pip install iris[sdma]``). Defaults to ``()`` (none).
+            ``pip install iris[sdma]``), and ``("rdma",)`` for GPU-initiated RDMA to peers Iris
+            cannot map, such as other nodes (see ``rdma_backend`` and :mod:`iris.rdma`).
+            Defaults to ``()`` (none).
+        device (int, str or torch.device, optional): GPU this rank runs on, as an index
+            into the visible GPUs, ``"cuda:N"``, or a ``torch.device``; ``"cuda"`` uses the
+            current device, so call ``torch.cuda.set_device`` first. ``None`` (default) uses
+            ``rank % visible GPUs``. It must be the GPU the process group is bound to; if the
+            group was initialized with ``device_id``, a different GPU raises ``ValueError``.
+        rdma_backend (str, optional): The RDMA backend for ``engines=("rdma",)``, one of
+            ``iris.rdma.BACKENDS``. ``"rccl_gin"`` (default): RCCL's GPU-Initiated Networking.
+            RCCL then provides the heap: one RCCL symmetric window of ``heap_size`` that cannot
+            grow, mapped by RCCL on every peer in its load/store team. Those peers are
+            ``ctx.rdma.direct`` and take ``iris.store``/``load``/atomics as usual; every other
+            peer has heap base 0 and is reached with :mod:`iris.rdma.device`. The backend is
+            ``ctx.rdma``; call ``ctx.rdma.close()`` (collective) when done with the context.
 
     Example:
         >>> ctx = iris.iris(heap_size=2**31)  # 2GB heap with torch allocator
@@ -99,7 +165,7 @@ class Iris:
 
     """
 
-    def __init__(self, heap_size=1 << 30, allocator_type="torch", engines=()):
+    def __init__(self, heap_size=1 << 30, allocator_type="torch", engines=(), device=None, rdma_backend="rccl_gin"):
         if engines is None:
             engines = ()
         elif isinstance(engines, str):
@@ -109,6 +175,8 @@ class Iris:
         unsupported = set(engines) - _SUPPORTED_ENGINES
         if unsupported:
             raise ValueError(f"Unsupported engines: {sorted(unsupported)}. Supported: {sorted(_SUPPORTED_ENGINES)}.")
+        if "sdma" in engines and "rdma" in engines:
+            raise ValueError('engines "sdma" and "rdma" cannot be combined yet')
         self._sdma_ep = None
         if "sdma" in engines:
             from iris.device.sdma_utils import bind_sdma_ep
@@ -119,7 +187,8 @@ class Iris:
         comm, cur_rank, num_ranks = init_distributed()
         num_gpus = count_devices()
 
-        gpu_id = cur_rank % num_gpus
+        gpu_id = _resolve_gpu_id(device, cur_rank, num_gpus)
+        require_process_group_device(gpu_id, device_given=device is not None)
         set_device(gpu_id)
 
         self.comm = comm
@@ -128,14 +197,42 @@ class Iris:
         self.gpu_id = gpu_id
         self.heap_size = heap_size
 
+        rank_gpus = None
+        if self._sdma_ep is not None:
+            # rocm-xio keys queues by device ordinal and only opens queues between GPUs this process can see
+            rank_gpus = rank_gpu_ordinals(gpu_id, num_ranks)
+            _require_sdma_visibility(rank_gpus)
+            self._copy_engine_gpus = rank_gpus
+
         if logger.isEnabledFor(logging.INFO):
             self._log_with_rank(
                 logging.INFO,
                 f"init: heap_size={heap_size / (1 << 30):.1f}GB rank={cur_rank}/{num_ranks} allocator={allocator_type}",
             )
 
-        # Initialize symmetric heap with specified allocator
-        self.heap = SymmetricHeap(heap_size, gpu_id, cur_rank, num_ranks, allocator_type)
+        # Initialize symmetric heap with specified allocator.
+        # Reserve room on top of the caller's heap_size for every Iris control-state allocation made
+        # below (see _internal_reservation_sizes), so heap_size stays fully usable.
+        internal_reservations = _internal_reservation_sizes(num_ranks, self._sdma_ep is not None)
+        self.rdma = None
+        region_provider = None
+        if "rdma" in engines:
+            from iris.rdma import create_backend
+
+            self.rdma = create_backend(rdma_backend)
+            if not self.rdma.provides_heap:
+                raise NotImplementedError(f"RDMA backend {rdma_backend!r} registers the heap; not wired up yet")
+            region_provider = self.rdma.allocate_heap
+        self.heap = SymmetricHeap(
+            heap_size,
+            gpu_id,
+            cur_rank,
+            num_ranks,
+            allocator_type,
+            reserved_bytes=internal_reservations,
+            rank_gpus=rank_gpus,
+            region_provider=region_provider,
+        )
         self.device = f"cuda:{gpu_id}"
         self.heap_bases = self.heap.get_heap_bases()
 
@@ -159,8 +256,16 @@ class Iris:
         distributed_barrier()
 
         self.copy_engines_device_ctx = None
+        self._sdma_all_gather_counters = None
         if self._sdma_ep is not None:
-            self._init_copy_engines(num_gpus, num_ranks, cur_rank)
+            self._init_copy_engines(num_ranks)
+            # all_gather(engine="sdma") arrival counters, one per source rank; allocated here since
+            # allocation is collective over all ranks, and a call may come from a subgroup
+            with self.heap.mark_internal():
+                self._sdma_all_gather_counters = (
+                    self.zeros((num_ranks,), dtype=torch.int64),
+                    torch.zeros(num_ranks, dtype=torch.int64, device=self.device),
+                )
 
         # Initialize CCL interface
         self.ccl = self.CCL(self)
@@ -168,8 +273,25 @@ class Iris:
         # Lazy initialization for ops interface
         self._ops = None
 
-        # Device-side barrier state, keyed by process group (None = all ranks).
-        self._device_barrier_state: dict[Any, torch.Tensor] = {}
+        # Pairwise counters for device_barrier(), shared by every process group. Allocated
+        # here because heap allocation is collective over all ranks; the heap was sized for it.
+        # Tagged internal so it counts against the reserved budget, not the user's usable heap.
+        with self.heap.mark_internal():
+            self._device_barrier_flags = self.zeros((num_ranks, num_ranks), dtype=torch.int32)
+
+        # Fail loud if Iris's actual internal (mark_internal) allocations drift from the reserved
+        # budget: _internal_reservation_sizes must list every mark_internal() allocation made above,
+        # or a newly added / relocated internal allocation silently eats the caller's usable heap.
+        # Only vmem_chunked tracks this budget; torch/vmem reserve a lump and do not.
+        allocator = self.heap.allocator
+        if hasattr(allocator, "internal_bytes") and hasattr(allocator, "reserved_bytes"):
+            if allocator.internal_bytes != allocator.reserved_bytes:
+                # RuntimeError rather than assert so the invariant stays enforced under python -O.
+                raise RuntimeError(
+                    f"Iris internal allocations ({allocator.internal_bytes} B) do not match the reserved "
+                    f"budget ({allocator.reserved_bytes} B); update _internal_reservation_sizes to cover "
+                    f"every mark_internal() allocation in Iris.__init__."
+                )
 
         # Initialize tracing
         self.tracing = Tracing(self)
@@ -177,24 +299,26 @@ class Iris:
         # Pre-build the device context tensor (rebuilt when tracing is enabled)
         self._build_device_context()
 
-    def _init_copy_engines(self, num_gpus, num_ranks, cur_rank):
+    def _init_copy_engines(self, num_ranks):
         sdma_ep = self._sdma_ep
         sdma_ep.init()
 
-        context_size = sdma_ep.QUEUE_DEVICE_CTX_SIZE
+        from iris.device.sdma_utils import queue_ctx_size
+
+        # One row per peer: rocm-xio's queue context plus the cached HW read index, which starts at 0 (a valid
+        # lower bound) and is kept up to date by the device-side reservations (see sdma_utils.can_write_up_to).
+        context_size = queue_ctx_size()
         self.copy_engines_device_ctx = torch.zeros((num_ranks, context_size), dtype=torch.uint64, device=self.device)
 
-        num_local_ranks = min(num_gpus, num_ranks)
-        cur_local_rank = cur_rank % num_local_ranks
-
-        for local_rank in range(num_local_ranks):
+        for peer_gpu in sorted(set(self._copy_engine_gpus)):
             # Device-initiated queues
-            sdma_ep.create_queue(cur_local_rank, local_rank)
+            sdma_ep.create_queue(self.gpu_id, peer_gpu)
             # Host-initiated queues
-            sdma_ep.create_host_queue(cur_local_rank, local_rank)
+            sdma_ep.create_host_queue(self.gpu_id, peer_gpu)
 
-            handle = sdma_ep.get_queue_device_ctx(cur_local_rank, local_rank)
-            self.debug(f"---- Queue {local_rank} ------------")
+        for peer_rank, peer_gpu in enumerate(self._copy_engine_gpus):
+            handle = sdma_ep.get_queue_device_ctx(self.gpu_id, peer_gpu)
+            self.debug(f"---- Queue {peer_rank} (GPU {self.gpu_id} -> GPU {peer_gpu}) ------------")
             self.debug(f"queue_buf {handle.queue_buf:#x} at {id(handle.queue_buf):#x}")
             self.debug(f"rptr {handle.rptr:#x} at {id(handle.rptr):#x}")
             self.debug(f"wptr {handle.wptr:#x} at {id(handle.wptr):#x}")
@@ -202,12 +326,12 @@ class Iris:
             self.debug(f"cached_write_ptr {handle.cached_wptr:#x} at {id(handle.cached_wptr):#x}")
             self.debug(f"committed_write_ptr {handle.committed_wptr:#x} at {id(handle.committed_wptr):#x}")
 
-            self.copy_engines_device_ctx[local_rank][0] = handle.queue_buf
-            self.copy_engines_device_ctx[local_rank][1] = handle.rptr
-            self.copy_engines_device_ctx[local_rank][2] = handle.wptr
-            self.copy_engines_device_ctx[local_rank][3] = handle.doorbell
-            self.copy_engines_device_ctx[local_rank][4] = handle.cached_wptr
-            self.copy_engines_device_ctx[local_rank][5] = handle.committed_wptr
+            self.copy_engines_device_ctx[peer_rank][0] = handle.queue_buf
+            self.copy_engines_device_ctx[peer_rank][1] = handle.rptr
+            self.copy_engines_device_ctx[peer_rank][2] = handle.wptr
+            self.copy_engines_device_ctx[peer_rank][3] = handle.doorbell
+            self.copy_engines_device_ctx[peer_rank][4] = handle.cached_wptr
+            self.copy_engines_device_ctx[peer_rank][5] = handle.committed_wptr
 
     def _require_copy_engine(self):
         if self._sdma_ep is None:
@@ -215,6 +339,10 @@ class Iris:
                 'SDMA is disabled; initialize Iris with engines=("sdma",) (needs `pip install iris[sdma]`).'
             )
         return self._sdma_ep
+
+    def _copy_engine_devices(self, to_rank):
+        """The (source, destination) device ordinals of this rank's copy-engine queue to ``to_rank``."""
+        return self.gpu_id, self._copy_engine_gpus[to_rank]
 
     def __del__(self):
         """Cleanup resources on deletion."""
@@ -1116,6 +1244,7 @@ class Iris:
 
         self._check_host_queue_idle(to_rank)
         from_rank = self.get_rank()
+        src_gpu, dst_gpu = self._copy_engine_devices(to_rank)
         from_ptr = from_tensor.data_ptr()
         to_ptr = self.heap.translate(to_tensor.data_ptr(), from_rank, to_rank)
         size = from_tensor.numel() * from_tensor.element_size()
@@ -1134,33 +1263,33 @@ class Iris:
             # Wait + copy + signal (two calls)
             wait_val = int(wait_value if wait_value is not None else 0)
             signal_val = int(signal_value)
-            sdma_ep.wait_flag_then_put(
-                from_rank, to_rank, channel, wait_ptr, wait_val, from_ptr, to_ptr, size, wait_bits
-            )
-            sdma_ep.signal(from_rank, to_rank, channel, signal_ptr, signal_val, signal_bits)
+            sdma_ep.wait_flag_then_put(src_gpu, dst_gpu, channel, wait_ptr, wait_val, to_ptr, from_ptr, size, wait_bits)
+            sdma_ep.signal(src_gpu, dst_gpu, channel, signal_ptr, signal_val, signal_bits)
         elif has_wait:
             # Wait + copy
             wait_val = int(wait_value if wait_value is not None else 0)
-            sdma_ep.wait_flag_then_put(
-                from_rank, to_rank, channel, wait_ptr, wait_val, from_ptr, to_ptr, size, wait_bits
-            )
+            sdma_ep.wait_flag_then_put(src_gpu, dst_gpu, channel, wait_ptr, wait_val, to_ptr, from_ptr, size, wait_bits)
         elif has_signal:
             # Copy + signal
             signal_val = int(signal_value)
-            sdma_ep.put_signal(from_rank, to_rank, channel, from_ptr, to_ptr, size, signal_ptr, signal_val, signal_bits)
+            sdma_ep.put_signal(src_gpu, dst_gpu, channel, to_ptr, from_ptr, size, signal_ptr, signal_val, signal_bits)
         else:
             # Simple copy
-            sdma_ep.put(from_rank, to_rank, channel, from_ptr, to_ptr, size)
+            sdma_ep.put(src_gpu, dst_gpu, channel, to_ptr, from_ptr, size)
 
         if not async_op:
-            sdma_ep.quiet(from_rank, to_rank, channel)
+            sdma_ep.quiet(src_gpu, dst_gpu, channel)
 
     def put_tile(
         self,
-        tile,
+        global_addr: int,
         to_rank: int,
-        to_ptr: int,
-        to_stride: int,
+        dst_addr: int,
+        data_size: int,
+        tile_height: int,
+        tile_width: int,
+        src_stride: int,
+        dst_stride: int,
         wait_flag: int = None,
         wait_value: int = None,
         signal_flag: int = None,
@@ -1176,10 +1305,14 @@ class Iris:
         Low-level API - caller provides pre-translated pointers for performance.
 
         Args:
-            tile: Pre-configured sdma_ep.Tile object with data pointer and dimensions set
+            global_addr: Source address of the tile's first element
             to_rank: Destination rank
-            to_ptr: Destination pointer (already translated to remote address space)
-            to_stride: Destination row stride in bytes
+            dst_addr: Destination address (already translated to remote address space)
+            data_size: Element size in bytes
+            tile_height: Number of rows
+            tile_width: Number of elements per row
+            src_stride: Source row stride in elements
+            dst_stride: Destination row stride in elements
             wait_flag: Optional LOCAL flag pointer to poll before transfer
             wait_value: Expected value for wait_flag
             signal_flag: Optional REMOTE flag pointer to atomic-add after transfer (already translated)
@@ -1188,65 +1321,63 @@ class Iris:
             channel: SDMA channel to use
 
         Examples:
-            >>> from xio import sdma_ep
-            >>> tile = sdma_ep.Tile()
-            >>> tile.pid_m = 0
-            >>> tile.pid_n = 0
-            >>> tile.block_m = 256
-            >>> tile.block_n = 256
-            >>> tile.elem_size = A.element_size()
-            >>> tile.src_stride = A.stride(0) * tile.elem_size
-            >>> tile.data = A.data_ptr()
-            >>> dst_ptr = shmem.translate(A.data_ptr(), src_rank, dst_rank)
-            >>> dst_stride = A.stride(0) * tile.elem_size
-            >>> wait_ptr = flag.data_ptr()
-            >>> signal_ptr = shmem.translate(flag.data_ptr(), src_rank, dst_rank)
-            >>> shmem.put_tile(tile, to_rank=1, to_ptr=dst_ptr, to_stride=dst_stride,
-            ...               wait_flag=wait_ptr, wait_value=256, signal_flag=signal_ptr)
+            >>> # Copy the top-left 256x256 tile of A to the same place on rank 1
+            >>> dst_addr = shmem.heap.translate(A.data_ptr(), src_rank, dst_rank)
+            >>> signal_ptr = shmem.heap.translate(flag.data_ptr(), src_rank, dst_rank)
+            >>> shmem.put_tile(A.data_ptr(), to_rank=1, dst_addr=dst_addr, data_size=A.element_size(),
+            ...                tile_height=256, tile_width=256, src_stride=A.stride(0), dst_stride=A.stride(0),
+            ...                wait_flag=flag.data_ptr(), wait_value=256, signal_flag=signal_ptr)
         """
         sdma_ep = self._require_copy_engine()
         self._check_host_queue_idle(to_rank)
-        from_rank = self.get_rank()
+        src_gpu, dst_gpu = self._copy_engine_devices(to_rank)
 
         wait_ptr, wait_bits = self._flag_pointer_and_bits(wait_flag, default_bits=32)
         signal_ptr, signal_bits = self._flag_pointer_and_bits(signal_flag, default_bits=32)
 
         has_wait = wait_ptr != 0
         has_signal = signal_ptr != 0
+        tile = (
+            int(dst_addr),
+            int(global_addr),
+            int(data_size),
+            int(tile_height),
+            int(tile_width),
+            int(dst_stride),
+            int(src_stride),
+        )
 
         if has_wait and has_signal:
             # Wait + tile copy + signal (two calls)
             wait_val = int(wait_value if wait_value is not None else 0)
             signal_val = int(signal_value)
-            sdma_ep.wait_flag_then_put_tile(
-                from_rank, to_rank, channel, wait_ptr, wait_val, tile, int(to_ptr), int(to_stride), wait_bits
-            )
-            sdma_ep.signal(from_rank, to_rank, channel, signal_ptr, signal_val, signal_bits)
+            sdma_ep.wait_flag_then_put_tile(src_gpu, dst_gpu, channel, wait_ptr, wait_val, *tile, wait_bits)
+            sdma_ep.signal(src_gpu, dst_gpu, channel, signal_ptr, signal_val, signal_bits)
         elif has_wait:
             # Wait + tile copy
             wait_val = int(wait_value if wait_value is not None else 0)
-            sdma_ep.wait_flag_then_put_tile(
-                from_rank, to_rank, channel, wait_ptr, wait_val, tile, int(to_ptr), int(to_stride), wait_bits
-            )
+            sdma_ep.wait_flag_then_put_tile(src_gpu, dst_gpu, channel, wait_ptr, wait_val, *tile, wait_bits)
         elif has_signal:
             # Tile copy + signal
             signal_val = int(signal_value)
-            sdma_ep.put_tile_signal(
-                from_rank, to_rank, channel, tile, int(to_ptr), int(to_stride), signal_ptr, signal_val, signal_bits
-            )
+            sdma_ep.put_tile_signal(src_gpu, dst_gpu, channel, *tile, signal_ptr, signal_val, signal_bits)
         else:
             # Simple tile copy
-            sdma_ep.put_tile(from_rank, to_rank, channel, tile, int(to_ptr), int(to_stride))
+            sdma_ep.put_tile(src_gpu, dst_gpu, channel, *tile)
 
         if not async_op:
-            sdma_ep.quiet(from_rank, to_rank, channel)
+            sdma_ep.quiet(src_gpu, dst_gpu, channel)
 
     def put_tiles(
         self,
-        tiles,
+        global_addrs,
         to_rank: int,
-        to_ptrs,
-        to_strides,
+        dst_addrs,
+        data_size: int,
+        tile_heights,
+        tile_widths,
+        src_strides,
+        dst_strides,
         wait_flag: int = None,
         wait_value: int = None,
         signal_flag: int = None,
@@ -1260,10 +1391,14 @@ class Iris:
         Requires initialization with ``engines=("sdma",)``.
 
         Args:
-            tiles: Sequence of pre-configured sdma_ep.Tile objects
+            global_addrs: Source address of each tile's first element
             to_rank: Destination rank
-            to_ptrs: Sequence of translated destination pointers
-            to_strides: Sequence of destination row strides in bytes
+            dst_addrs: Translated destination address of each tile
+            data_size: Element size in bytes, shared by all tiles
+            tile_heights: Number of rows of each tile
+            tile_widths: Number of elements per row of each tile
+            src_strides: Source row stride of each tile, in elements
+            dst_strides: Destination row stride of each tile, in elements
             wait_flag: Optional LOCAL flag pointer to poll before all transfers
             wait_value: Expected value for wait_flag
             signal_flag: Optional REMOTE flag pointer to atomic-add after all transfers
@@ -1273,45 +1408,49 @@ class Iris:
         """
         sdma_ep = self._require_copy_engine()
         self._check_host_queue_idle(to_rank)
-        from_rank = self.get_rank()
+        src_gpu, dst_gpu = self._copy_engine_devices(to_rank)
 
-        if len(tiles) != len(to_ptrs) or len(tiles) != len(to_strides):
-            raise ValueError("tiles, to_ptrs, and to_strides must have the same length")
+        per_tile = (global_addrs, dst_addrs, tile_heights, tile_widths, src_strides, dst_strides)
+        if len({len(values) for values in per_tile}) != 1:
+            raise ValueError(
+                "global_addrs, dst_addrs, tile_heights, tile_widths, src_strides, and dst_strides must have the same length"
+            )
 
         wait_ptr, wait_bits = self._flag_pointer_and_bits(wait_flag, default_bits=32)
         signal_ptr, signal_bits = self._flag_pointer_and_bits(signal_flag, default_bits=32)
 
         has_wait = wait_ptr != 0
         has_signal = signal_ptr != 0
-
-        to_ptr_list = [int(p) for p in to_ptrs]
-        to_stride_list = [int(s) for s in to_strides]
+        tiles = (
+            [int(a) for a in dst_addrs],
+            [int(a) for a in global_addrs],
+            int(data_size),
+            [int(h) for h in tile_heights],
+            [int(w) for w in tile_widths],
+            [int(s) for s in dst_strides],
+            [int(s) for s in src_strides],
+        )
 
         if has_wait and has_signal:
             # Wait + tiles copy + signal (two calls)
             wait_val = int(wait_value if wait_value is not None else 0)
             signal_val = int(signal_value)
-            sdma_ep.wait_flag_then_put_tiles(
-                from_rank, to_rank, channel, wait_ptr, wait_val, list(tiles), to_ptr_list, to_stride_list, wait_bits
-            )
-            sdma_ep.signal(from_rank, to_rank, channel, signal_ptr, signal_val, signal_bits)
+            sdma_ep.wait_flag_then_put_tiles(src_gpu, dst_gpu, channel, wait_ptr, wait_val, *tiles, wait_bits)
+            sdma_ep.signal(src_gpu, dst_gpu, channel, signal_ptr, signal_val, signal_bits)
         elif has_wait:
             # Wait + tiles copy
             wait_val = int(wait_value if wait_value is not None else 0)
-            sdma_ep.wait_flag_then_put_tiles(
-                from_rank, to_rank, channel, wait_ptr, wait_val, list(tiles), to_ptr_list, to_stride_list, wait_bits
-            )
+            sdma_ep.wait_flag_then_put_tiles(src_gpu, dst_gpu, channel, wait_ptr, wait_val, *tiles, wait_bits)
         elif has_signal:
-            # Tiles copy + signal (loop + signal)
+            # Tiles copy + signal
             signal_val = int(signal_value)
-            sdma_ep.put_tiles(from_rank, to_rank, channel, list(tiles), to_ptr_list, to_stride_list)
-            sdma_ep.signal(from_rank, to_rank, channel, signal_ptr, signal_val, signal_bits)
+            sdma_ep.put_tiles_signal(src_gpu, dst_gpu, channel, *tiles, signal_ptr, signal_val, signal_bits)
         else:
             # Simple tiles copy
-            sdma_ep.put_tiles(from_rank, to_rank, channel, list(tiles), to_ptr_list, to_stride_list)
+            sdma_ep.put_tiles(src_gpu, dst_gpu, channel, *tiles)
 
         if not async_op:
-            sdma_ep.quiet(from_rank, to_rank, channel)
+            sdma_ep.quiet(src_gpu, dst_gpu, channel)
 
     def quiet(self, to_rank: int = None, channel: int = 0):
         """
@@ -1330,15 +1469,14 @@ class Iris:
             >>> shmem.quiet()  # Wait for all ranks
         """
         sdma_ep = self._require_copy_engine()
-        src_rank = self.get_rank()
         if to_rank is not None:
             self._check_host_queue_idle(to_rank)
-            sdma_ep.quiet(src_rank, to_rank, channel)
+            sdma_ep.quiet(*self._copy_engine_devices(to_rank), channel)
         else:
             # Quiet to all ranks
-            for rank in range(self.get_num_ranks()):
+            for rank, peer_gpu in enumerate(self._copy_engine_gpus):
                 self._check_host_queue_idle(rank)
-                sdma_ep.quiet(src_rank, rank, channel)
+                sdma_ep.quiet(self.gpu_id, peer_gpu, channel)
 
     def _check_host_queue_idle(self, to_rank):
         # Chains parked on a host queue block everything queued behind them, quiet() included
@@ -1493,10 +1631,10 @@ class Iris:
 
         Unlike ``barrier()`` which uses host-side ``torch.distributed.barrier()``,
         this uses device-side atomic operations on the symmetric heap to synchronize
-        ranks. Stateless w.r.t. host-side epoch tracking: each rank's flag on
-        the heap serves as its own epoch counter, managed entirely by the GPU
-        via atomic_add. A persistent per-group flags tensor is cached in
-        ``_device_barrier_state``.
+        ranks. Stateless w.r.t. host-side epoch tracking: the counters live on
+        the heap and are managed entirely by the GPU via atomic_add. They are
+        allocated once in ``__init__`` and shared by every process group, so this
+        never allocates and needs only the group's members to take part.
 
         Args:
             group (ProcessGroup, optional): The process group to synchronize.
@@ -1506,11 +1644,14 @@ class Iris:
             >>> ctx = iris.iris(1 << 20)
             >>> ctx.device_barrier()  # Synchronize all ranks on device
         """
-        if group not in self._device_barrier_state:
-            self._device_barrier_state[group] = self.zeros((self.num_ranks,), dtype=torch.int32)
-
+        if self.rdma is not None and not all(self.rdma.direct):
+            # Its flags are written with iris.atomic_* stores, which only reach direct peers
+            raise RuntimeError(
+                "device_barrier needs every peer load/store reachable; with engines=('rdma',) some are not. "
+                "Use barrier(), or signals from iris.rdma.device."
+            )
         distributed_device_barrier(
-            self._device_barrier_state[group],
+            self._device_barrier_flags,
             group,
             self.cur_rank,
             self.num_ranks,
@@ -1530,6 +1671,38 @@ class Iris:
             >>> print(device)  # cuda:0
         """
         return self.heap.get_device()
+
+    def memory_stats(self):
+        """
+        Return capacity and accounting statistics for the symmetric heap.
+
+        For the ``vmem_chunked`` allocator this reports heap_size, usable, used, free,
+        largest-allocatable, internal (Iris control state), and reserved bytes, alongside chunk/VA
+        sizing. ``usable_bytes`` is the real user budget left (``heap_size`` minus user allocations;
+        internal control state is paid from the reservation). ``va_headroom_bytes`` and
+        ``largest_allocatable_bytes`` are bounded by the VA reservation and growth, not by physical
+        HBM, so they can far exceed ``usable_bytes``.
+
+        ``internal_bytes`` counts only the control state allocated at init (the device-barrier flags,
+        plus the SDMA all-gather counters when ``engines=("sdma",)``) -- the allocations covered by
+        the reserved budget. Library workspaces created lazily on first use (e.g. ``TriggeredPlan``
+        gates, the CCL ring buffer, ops locks) are allocated out of the user's usable heap and count
+        as ``used_bytes``, not ``internal_bytes``; do not read ``internal_bytes`` as "everything Iris
+        owns".
+
+        The full field set is only populated for ``vmem_chunked``; the ``torch`` and ``vmem``
+        allocators return just ``{"heap_size", "reserved_bytes"}``, so guard accesses to the
+        capacity fields (e.g. ``stats.get("usable_bytes")``) if the allocator type may vary.
+
+        Returns:
+            dict: Capacity/accounting fields for the active allocator.
+
+        Example:
+            >>> ctx = iris.iris(1 << 30, allocator_type="vmem_chunked")
+            >>> stats = ctx.memory_stats()
+            >>> print(stats["usable_bytes"], stats["internal_bytes"])
+        """
+        return self.heap.get_capacity()
 
     def get_cu_count(self):
         """
@@ -1676,12 +1849,60 @@ class Iris:
                 >>> config = Config(use_gluon=True, all_gather_variant="tdm", block_size_m=128, block_size_n=256, num_warps=16)
                 >>> ctx.ccl.all_gather(output_tensor, input_tensor, config=config)
 
+                >>> # Move the data with the SDMA copy engines instead of compute units
+                >>> ctx = iris.iris(engines=("sdma",))
+                >>> ctx.ccl.all_gather(output_tensor, input_tensor, config=Config(engine="sdma"))
+
                 >>> # Async operation (no barrier)
                 >>> ctx.ccl.all_gather(output_tensor, input_tensor, async_op=True)
             """
             from iris.ccl.all_gather import all_gather
 
             all_gather(output_tensor, input_tensor, self._iris, group=group, async_op=async_op, config=config)
+
+        def prepare_all_gather(self, output_tensor, schedule=None, timeout=30.0, prepare_ahead=False):
+            """
+            Prepare an in-place all-gather that a producer kernel triggers on the SDMA copy engines.
+
+            Experimental: returns an ``iris.experimental.plan.TriggeredPlan``, which may change
+            between releases without deprecation. Collective, and needs a context created with
+            ``engines=("sdma",)``.
+
+            Rank ``r`` owns rows ``[r * M, (r + 1) * M)`` of ``output_tensor``, where ``M`` is its
+            first dimension divided by the number of ranks. Each round, the producer writes its rows
+            and marks each chunk of ``schedule`` ready; the copy engine sends the chunk to every peer
+            while the producer keeps running. See the Triggered Plans guide.
+
+            Args:
+                output_tensor: Contiguous tensor on the symmetric heap of shape (world_size * M, ...).
+                schedule: This rank's chunks, built from its own rows with the
+                    ``iris.experimental.plan`` builders (``whole``, ``chunks``, ``tile_chunks``) and
+                    ``base=output_tensor``. Default: ``whole()`` of its rows, one chunk marked ready
+                    once per round.
+                timeout: Seconds the plan's ``wait()``, ``close()`` and round fence wait before raising.
+                prepare_ahead: Allow the plan's ``prepare_next()``, which prepares the next round
+                    while this one runs. The plan then holds queue space for two rounds.
+
+            Returns:
+                TriggeredPlan, prepared for its first round.
+
+            Example:
+                >>> from iris.experimental.plan import tile_chunks
+                >>> ctx = iris.iris(heap_size, engines=("sdma",))
+                >>> out = ctx.zeros(world_size * M, N, dtype=torch.bfloat16)
+                >>> mine = out[rank * M : (rank + 1) * M]
+                >>> schedule = tile_chunks(mine, (BM, BN), tiles_per_chunk=num_programs, base=out)
+                >>> with ctx.ccl.prepare_all_gather(out, schedule) as plan:
+                ...     for step in range(steps):
+                ...         handle = plan.start()
+                ...         producer[(num_programs,)](..., handle)  # TriggeredView.mark_ready(chunk)
+                ...         plan.wait()
+                ...         ...  # read out
+                ...         plan.next_round()
+            """
+            from iris.ccl.sdma.all_gather import prepare
+
+            return prepare(output_tensor, self._iris, schedule=schedule, timeout=timeout, prepare_ahead=prepare_ahead)
 
         def all_reduce_preamble(self, output_tensor, input_tensor, config=None, workspace=None):
             """
@@ -1796,7 +2017,7 @@ class Iris:
             )
 
 
-def iris(heap_size=1 << 30, allocator_type="torch", engines=()):
+def iris(heap_size=1 << 30, allocator_type="torch", engines=(), device=None, rdma_backend="rccl_gin"):
     """
     Create and return an Iris instance with the specified heap size.
 
@@ -1805,6 +2026,8 @@ def iris(heap_size=1 << 30, allocator_type="torch", engines=()):
         allocator_type (str): Type of allocator to use. Options: "torch" (default), "vmem".
                               Can be overridden with IRIS_ALLOCATOR environment variable.
         engines (str or tuple of str, optional): See :class:`Iris`.
+        device (int, str or torch.device, optional): See :class:`Iris`.
+        rdma_backend (str, optional): See :class:`Iris`.
 
     Returns:
         Iris: An initialized Iris instance.
@@ -1818,4 +2041,4 @@ def iris(heap_size=1 << 30, allocator_type="torch", engines=()):
         >>> iris_ctx = iris.iris(2**30, allocator_type="vmem")
         >>> tensor = iris_ctx.zeros(1024, 1024)
     """
-    return Iris(heap_size, allocator_type, engines=engines)
+    return Iris(heap_size, allocator_type, engines=engines, device=device, rdma_backend=rdma_backend)

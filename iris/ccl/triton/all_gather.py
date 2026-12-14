@@ -92,7 +92,7 @@ def persistent_all_gather(
         input_mask = (rm_input[:, None] < M) & (rn[None, :] < N)
 
         # Compute input offset and load local shard data once
-        input_base_m = rm_input[:, None] * stride_in_m
+        input_base_m = rm_input[:, None].to(tl.int64) * stride_in_m
         input_base_n = rn[None, :] * stride_in_n
         input_offset = input_base_m + input_base_n
         input_ptr_source = input_ptr + input_offset
@@ -116,7 +116,7 @@ def persistent_all_gather(
             combined_mask = input_mask & output_mask
 
             # Compute output offset
-            output_base_m = rm_output[:, None] * stride_out_m
+            output_base_m = rm_output[:, None].to(tl.int64) * stride_out_m
             output_base_n = rn[None, :] * stride_out_n
             output_offset = output_base_m + output_base_n
             output_ptr_target = output_ptr + output_offset
@@ -235,7 +235,7 @@ def persistent_all_gather_partitioned(
         input_mask = (rm_input[:, None] < M) & (rn[None, :] < N)
 
         # Compute input offset and load local shard data once
-        input_base_m = rm_input[:, None] * stride_in_m
+        input_base_m = rm_input[:, None].to(tl.int64) * stride_in_m
         input_base_n = rn[None, :] * stride_in_n
         input_offset = input_base_m + input_base_n
         input_ptr_source = input_ptr + input_offset
@@ -254,7 +254,7 @@ def persistent_all_gather_partitioned(
         combined_mask = input_mask & output_mask
 
         # Compute output offset
-        output_base_m = rm_output[:, None] * stride_out_m
+        output_base_m = rm_output[:, None].to(tl.int64) * stride_out_m
         output_base_n = rn[None, :] * stride_out_n
         output_offset = output_base_m + output_base_n
         output_ptr_target = output_ptr + output_offset
@@ -293,8 +293,10 @@ def launch(
     stride_in_m, stride_in_n = input_tensor.stride(0), input_tensor.stride(1)
     stride_out_m, stride_out_n = output_tensor.stride(0), output_tensor.stride(1)
 
+    variant = config.all_gather_variant or "persistent"
+
     # Validate COMM_SMS divisibility for partitioned variant
-    if config.all_gather_variant == "partitioned" and config.comm_sms % world_size != 0:
+    if variant == "partitioned" and config.comm_sms % world_size != 0:
         raise ValueError(
             f"For all_gather_variant='partitioned', COMM_SMS ({config.comm_sms}) must be divisible by world_size ({world_size}). "
             f"Please adjust config.comm_sms to be a multiple of {world_size}."
@@ -303,12 +305,12 @@ def launch(
     heap_bases = ctx.get_heap_bases()
 
     # Dispatch to the appropriate kernel based on variant
-    if config.all_gather_variant == "persistent":
+    if variant == "persistent":
         kernel_fn = persistent_all_gather
-    elif config.all_gather_variant == "partitioned":
+    elif variant == "partitioned":
         kernel_fn = persistent_all_gather_partitioned
     else:
-        raise ValueError(f"Unknown all_gather_variant: {config.all_gather_variant}")
+        raise ValueError(f"Unknown all_gather_variant: {variant}")
 
     iris_launch(
         kernel_fn,

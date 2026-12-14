@@ -75,6 +75,7 @@ _PCI_BUS_ID_BYTES = 256
 hipMemAllocationTypePinned = 0x1
 hipMemHandleTypeFabric = 0x8
 hipMemLocationTypeDevice = 0x1
+hipMemAllocationGranularityMinimum = 0x0
 hipMemAllocationGranularityRecommended = 0x1
 hipMemAccessFlagsProtReadWrite = 0x3
 
@@ -145,6 +146,7 @@ class hipMemFabricHandle(ctypes.Structure):
 
 class _amdsmi_bdf_bitfields(ctypes.Structure):
     _pack_ = 1
+    _layout_ = "ms"
     _fields_ = [
         ("function_number", ctypes.c_uint64, 3),
         ("device_number", ctypes.c_uint64, 5),
@@ -155,6 +157,7 @@ class _amdsmi_bdf_bitfields(ctypes.Structure):
 
 class amdsmi_bdf_t(ctypes.Union):
     _pack_ = 1
+    _layout_ = "ms"
     _fields_ = [
         ("bdf", _amdsmi_bdf_bitfields),
         ("as_uint", ctypes.c_uint64),
@@ -163,6 +166,7 @@ class amdsmi_bdf_t(ctypes.Union):
 
 class amdsmi_fabric_info_v1_t(ctypes.Structure):
     _pack_ = 1
+    _layout_ = "ms"
     _fields_ = [
         ("accelerator_id", ctypes.c_uint32),
         ("fabric_type", ctypes.c_uint32),
@@ -181,11 +185,13 @@ class amdsmi_fabric_info_v1_t(ctypes.Structure):
 
 class _amdsmi_fabric_info_union(ctypes.Union):
     _pack_ = 1
+    _layout_ = "ms"
     _fields_ = [("v1", amdsmi_fabric_info_v1_t)]
 
 
 class amdsmi_fabric_info_ver_t(ctypes.Structure):
     _pack_ = 1
+    _layout_ = "ms"
     _fields_ = [
         ("version", ctypes.c_uint32),
         ("fabric_version", _amdsmi_fabric_info_union),
@@ -194,6 +200,7 @@ class amdsmi_fabric_info_ver_t(ctypes.Structure):
 
 class amdsmi_fabric_info_t(ctypes.Structure):
     _pack_ = 1
+    _layout_ = "ms"
     _fields_ = [
         ("bdf", amdsmi_bdf_t),
         ("fabric_info", amdsmi_fabric_info_ver_t),
@@ -472,8 +479,13 @@ class AmdFabricDriver(BaseDriver):
     def __init__(self) -> None:
         self._device_ordinal: int = 0
         self._granularity: Optional[int] = None
+        self._min_granularity: Optional[int] = None
         self._initialized: bool = False
         self._fabric_domain: Optional[tuple[str, int]] = None
+        # Maps an over-aligned VA (returned by reserve_va) to the raw
+        # (base, size) actually reserved from the driver, so free_va can
+        # release the original reservation. See reserve_va for details.
+        self._aligned_reservations: dict[int, tuple[int, int]] = {}
 
     def _check_initialized(self) -> None:
         if not self._initialized:
@@ -488,22 +500,35 @@ class AmdFabricDriver(BaseDriver):
         props.win32HandleMetaData = None
         return props
 
-    def _get_granularity(self) -> int:
-        if self._granularity is not None:
-            return self._granularity
+    def _query_granularity(self, granularity_flag: int) -> int:
+        """Query HIP for a granularity value.
 
+        ``granularity_flag`` must be one of ``hipMemAllocationGranularityMinimum``
+        or ``hipMemAllocationGranularityRecommended`` (defined above); it is passed
+        straight through to ``hipMemGetAllocationGranularity``'s ``option`` argument.
+        """
         props = self._make_alloc_props()
         granularity = ctypes.c_size_t()
         _hip_try(
             _hip.hipMemGetAllocationGranularity(
                 ctypes.byref(granularity),
                 ctypes.byref(props),
-                hipMemAllocationGranularityRecommended,
+                granularity_flag,
             ),
             "hipMemGetAllocationGranularity",
         )
-        self._granularity = int(granularity.value)
+        return int(granularity.value)
+
+    def _get_recommended_granularity(self) -> int:
+        """Recommended granularity, used for sizing/aligning this driver's own mappings."""
+        if self._granularity is None:
+            self._granularity = self._query_granularity(hipMemAllocationGranularityRecommended)
         return self._granularity
+
+    def _get_min_granularity(self) -> int:
+        if self._min_granularity is None:
+            self._min_granularity = self._query_granularity(hipMemAllocationGranularityMinimum)
+        return self._min_granularity
 
     def _mem_set_access(self, va: int, size: int) -> None:
         desc = hipMemAccessDesc()
@@ -567,6 +592,7 @@ class AmdFabricDriver(BaseDriver):
         _hip_try(_hip.hipSetDevice(device_ordinal), "hipSetDevice")
         self._device_ordinal = device_ordinal
         self._granularity = None
+        self._min_granularity = None
         self._fabric_domain = self._query_fabric_domain()
         self._initialized = True
         logger.info(
@@ -590,7 +616,7 @@ class AmdFabricDriver(BaseDriver):
         """
         self._check_initialized()
         props = self._make_alloc_props()
-        granularity = self._get_granularity()
+        granularity = self._get_recommended_granularity()
         alloc_size = _round_up(size, granularity)
 
         reserved_va = placement is None
@@ -710,7 +736,7 @@ class AmdFabricDriver(BaseDriver):
         self._check_initialized()
         imported_handle = self._import_handle(handle_bytes)
 
-        granularity = self._get_granularity()
+        granularity = self._get_recommended_granularity()
         va_owned = placement is None
         mapped_va = int(placement.va) if placement is not None else 0
         mapped = False
@@ -861,26 +887,56 @@ class AmdFabricDriver(BaseDriver):
         _run_cleanup_steps(*steps)
 
     def get_minimum_granularity(self) -> int:
-        """Return the HIP VMM allocation granularity for this device."""
+        """Return the smallest legal HIP VMM allocation granularity for this device."""
         self._check_initialized()
-        return self._get_granularity()
+        return self._get_min_granularity()
+
+    def get_recommended_granularity(self) -> int:
+        """Return the recommended (performant) HIP VMM allocation granularity for this device."""
+        self._check_initialized()
+        return self._get_recommended_granularity()
 
     def reserve_va(self, size: int, alignment: int = 0) -> int:
-        """Reserve a HIP virtual address range without backing memory."""
-        self._check_initialized()
-        if alignment == 0:
-            alignment = self._get_granularity()
+        """Reserve a HIP virtual address range without backing memory.
 
+        hipMemAddressReserve only guarantees the returned base is aligned to the
+        allocation granularity; the ``alignment`` argument is a hint and larger
+        requests are not honored by the driver on this stack. When a caller needs
+        a base aligned beyond the granule (e.g. aligned symmetric-heap bases) we
+        over-reserve by ``alignment`` extra bytes, trim to the first aligned
+        address inside the range, and record the raw reservation so that free_va
+        releases the original (base, size).
+        """
+        self._check_initialized()
+        granularity = self._get_recommended_granularity()
+        if alignment == 0:
+            alignment = granularity
+
+        if alignment <= granularity:
+            reserved = ctypes.c_void_p()
+            _hip_try(
+                _hip.hipMemAddressReserve(ctypes.byref(reserved), size, alignment, None, 0),
+                "hipMemAddressReserve",
+            )
+            if reserved.value is None:
+                raise AmdFabricError("hipMemAddressReserve returned a null VA")
+            return int(reserved.value)
+
+        raw_size = size + alignment
         reserved = ctypes.c_void_p()
         _hip_try(
-            _hip.hipMemAddressReserve(ctypes.byref(reserved), size, alignment, None, 0),
+            _hip.hipMemAddressReserve(ctypes.byref(reserved), raw_size, granularity, None, 0),
             "hipMemAddressReserve",
         )
         if reserved.value is None:
             raise AmdFabricError("hipMemAddressReserve returned a null VA")
-        return int(reserved.value)
+        raw_va = int(reserved.value)
+        aligned_va = raw_va + (-raw_va % alignment)
+        self._aligned_reservations[aligned_va] = (raw_va, raw_size)
+        return aligned_va
 
     def free_va(self, va: int, size: int) -> None:
         """Free a HIP VA range previously returned by reserve_va."""
         self._check_initialized()
-        _hip_try(_hip.hipMemAddressFree(ctypes.c_void_p(va), size), "hipMemAddressFree")
+        raw_va, raw_size = self._aligned_reservations.pop(va, (va, size))
+        _hip_try(_hip.hipMemAddressFree(ctypes.c_void_p(raw_va), raw_size), "hipMemAddressFree")

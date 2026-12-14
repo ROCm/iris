@@ -8,7 +8,7 @@ Copy-engine transfers prepared once and released by kernels, every round. See
 ## TriggeredPlan
 ```{eval-rst}
 .. autoclass:: iris.experimental.plan.TriggeredPlan
-   :members: start, wait, next_round, run, close, chunk_id
+   :members: start, wait, prepare_next, next_round, run, close, chunk_id
 ```
 
 ## Schedules
@@ -23,11 +23,13 @@ Copy-engine transfers prepared once and released by kernels, every round. See
 ## TriggeredView (device)
 ```{eval-rst}
 .. autoclass:: iris.experimental.plan.TriggeredView
-   :members: initialize, mark_ready, arrived, wait, owns
+   :members: initialize, mark_ready, arrived, wait, group_arrived, wait_group, sent, wait_sent, owns
+   :exclude-members: __init__, view, gates, round, rank, num_chunks
 ```
 
 ## TriggeredView (Gluon device)
 ```{eval-rst}
 .. autoclass:: iris.experimental.plan.gluon.TriggeredView
-   :members: initialize, mark_ready, arrived, wait, owns
+   :members: initialize, mark_ready, arrived, wait, group_arrived, wait_group, sent, wait_sent, owns
+   :exclude-members: __init__, view, gates, round, rank, num_chunks
 ```

@@ -19,7 +19,7 @@ from iris.host.tracing.kernel_artifacts import iris_launch
 from tritonblas.kernels.stages import GemmContext, ScheduleContext, Tile, chiplet_transform_chunked, make_input_view
 from tritonblas.matmul import _make_matmul_selector
 
-from .config import FusedConfig
+from .config import FusedConfig, require_cu_engine
 from .workspace import FusedWorkspace
 from .tritonblas_launch_wave_schedule import build_compact_xcd_schedule
 
@@ -868,6 +868,7 @@ def matmul_all_reduce(
     """
     if config is None:
         config = FusedConfig()
+    require_cu_engine(config, "matmul_all_reduce")
     if config.all_reduce_variant == "two_shot" and workspace is not None and workspace.config is not None:
         config = workspace.config
 

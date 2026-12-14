@@ -35,6 +35,9 @@ class FusedWorkspace:
         a_inbox: Receiver-side inbox holding partial results published by other ranks
         completion_signals: Cumulative arrival counters for the kernel exit barrier
         compact_xcd_schedule: Compact XCD-local tile schedule (``two_shot_compact`` only)
+        inbox, staging, arrivals, calls, publish_tickets, strip_counters, partition_counters, rs_key:
+            buffers and counters of matmul_reduce_scatter (counters only grow, so pass the workspace
+            back in)
 
         prepared: Whether workspace has been initialized for current operation
     """
@@ -55,6 +58,28 @@ class FusedWorkspace:
     a_inbox: Optional[torch.Tensor] = None  # Receiver-side inbox/reduction buffer
     completion_signals: Optional[torch.Tensor] = None  # Exit-barrier arrival counters
     compact_xcd_schedule: Optional[object] = None  # Compact XCD-local two-shot schedule
+
+    # matmul_reduce_scatter
+    inbox: Optional[torch.Tensor] = None  # Symmetric bytes, two halves: every rank's partials of this rank's rows
+    staging: Optional[torch.Tensor] = None  # Local bytes, two halves (engine="sdma"): partials for other ranks
+    arrivals: Optional[torch.Tensor] = None  # Symmetric: per source rank, one per call
+    calls: Optional[torch.Tensor] = None  # Calls published so far, on the device
+    publish_tickets: Optional[torch.Tensor] = None
+    strip_counters: Optional[torch.Tensor] = None
+    partition_counters: Optional[torch.Tensor] = None
+    rs_key: Optional[tuple] = None
+
+    # Copy-engine workspace
+    completion_signals: Optional[torch.Tensor] = None  # (world_size,) sender-completion slots
+
+    # Launch-wave copy-engine metadata
+    wave_tile_counts: Optional[torch.Tensor] = None
+    wave_transfer_offsets: Optional[torch.Tensor] = None
+    wave_transfer_counts: Optional[torch.Tensor] = None
+    transfer_row_offsets: Optional[torch.Tensor] = None
+    transfer_col_offsets: Optional[torch.Tensor] = None
+    transfer_width_bytes: Optional[torch.Tensor] = None
+    transfer_heights: Optional[torch.Tensor] = None
 
     prepared: bool = False
 
@@ -103,4 +128,15 @@ class FusedWorkspace:
         self.config = None
         self.launch_params = None
         self.generation = 0
+        self.inbox = self.staging = self.arrivals = self.calls = self.publish_tickets = None
+        self.strip_counters = self.partition_counters = None
+        self.rs_key = None
+        self.completion_signals = None
+        self.wave_tile_counts = None
+        self.wave_transfer_offsets = None
+        self.wave_transfer_counts = None
+        self.transfer_row_offsets = None
+        self.transfer_col_offsets = None
+        self.transfer_width_bytes = None
+        self.transfer_heights = None
         self.prepared = False

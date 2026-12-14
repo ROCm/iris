@@ -34,6 +34,17 @@ if [ -z "$COMMAND" ]; then
     exit 1
 fi
 
+# Already inside the CI image (the cluster runner starts one container per node,
+# see .github/scripts/cluster/node.sh, with the checkout at /iris_workspace):
+# run the command here rather than starting a container within the container.
+if [ "${IRIS_IN_CONTAINER:-0}" = "1" ]; then
+    export HSA_NO_SCRATCH_RECLAIM=1
+    if [ -n "$GPU_DEVICES" ]; then
+        export HIP_VISIBLE_DEVICES="$GPU_DEVICES"
+    fi
+    cd /iris_workspace && exec bash -c "$COMMAND"
+fi
+
 # Check which container runtime is available
 if command -v apptainer &> /dev/null; then
     CONTAINER_RUNTIME="apptainer"
@@ -53,7 +64,9 @@ if [ "$CONTAINER_RUNTIME" = "apptainer" ]; then
         IMAGE="$CUSTOM_IMAGE"
     else
         # Calculate checksum of def file to find the correct subdirectory
-        DEF_FILE=apptainer/iris.def
+        # IRIS_DEF_FILE selects another definition (e.g. apptainer/iris-rocm7.def).
+        # Images are cached by the definition's checksum, so variants never collide.
+        DEF_FILE=${IRIS_DEF_FILE:-apptainer/iris.def}
         if [ ! -f "$DEF_FILE" ]; then
             echo "[ERROR] Definition file $DEF_FILE not found" >&2
             exit 1
@@ -81,10 +94,9 @@ if [ "$CONTAINER_RUNTIME" = "apptainer" ]; then
     # Set required RCCL environment variable for ROCm
     EXEC_CMD="$EXEC_CMD --env HSA_NO_SCRATCH_RECLAIM=1"
     
-    # Restrict ROCr to the physical GPU ordinals allocated by CI. HIP then
-    # exposes these devices as logical indices starting at zero.
+    # Add GPU selection if specified
     if [ -n "$GPU_DEVICES" ]; then
-        EXEC_CMD="$EXEC_CMD --env ROCR_VISIBLE_DEVICES=${GPU_DEVICES}"
+        EXEC_CMD="$EXEC_CMD --env HIP_VISIBLE_DEVICES=${GPU_DEVICES}"
     fi
     
     # Add standard flags
@@ -119,10 +131,9 @@ elif [ "$CONTAINER_RUNTIME" = "docker" ]; then
     # Set required RCCL environment variable for ROCm
     RUN_CMD="$RUN_CMD -e HSA_NO_SCRATCH_RECLAIM=1"
     
-    # Restrict ROCr to the physical GPU ordinals allocated by CI. HIP then
-    # exposes these devices as logical indices starting at zero.
+    # Add GPU selection if specified
     if [ -n "$GPU_DEVICES" ]; then
-        RUN_CMD="$RUN_CMD -e ROCR_VISIBLE_DEVICES=${GPU_DEVICES}"
+        RUN_CMD="$RUN_CMD -e HIP_VISIBLE_DEVICES=${GPU_DEVICES}"
     fi
     
     # Execute and capture exit code

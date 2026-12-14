@@ -202,8 +202,8 @@ def persistent_all_reduce_atomic(
 
         # Use the original rm/rn for offsets (mask will prevent out-of-bounds access)
         # This avoids double-counting that occurs with modulo when block_size > dimension
-        input_offset = rm[:, None] * stride_in_m + rn[None, :] * stride_in_n
-        output_offset = rm[:, None] * stride_out_m + rn[None, :] * stride_out_n
+        input_offset = rm[:, None].to(tl.int64) * stride_in_m + rn[None, :] * stride_in_n
+        output_offset = rm[:, None].to(tl.int64) * stride_out_m + rn[None, :] * stride_out_n
 
         input_ptr_local = input_ptr + input_offset
         input_ptr_local = tl.multiple_of(input_ptr_local, (BLOCK_SIZE_M, BLOCK_SIZE_N))
@@ -298,8 +298,8 @@ def persistent_all_reduce_spinlock(
         rn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_SIZE_N), BLOCK_SIZE_N)
         mask = (rm[:, None] < M) & (rn[None, :] < N)
 
-        input_offset = rm[:, None] * stride_in_m + rn[None, :] * stride_in_n
-        output_offset = rm[:, None] * stride_out_m + rn[None, :] * stride_out_n
+        input_offset = rm[:, None].to(tl.int64) * stride_in_m + rn[None, :] * stride_in_n
+        output_offset = rm[:, None].to(tl.int64) * stride_out_m + rn[None, :] * stride_out_n
 
         # Load local contribution
         local_data = tl.load(input_ptr + input_offset, mask=mask, other=0.0)
@@ -401,8 +401,8 @@ def persistent_all_reduce_one_shot(
         rn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_SIZE_N), BLOCK_SIZE_N)
         mask = (rm[:, None] < M) & (rn[None, :] < N)
 
-        input_offset = rm[:, None] * stride_in_m + rn[None, :] * stride_in_n
-        output_offset = rm[:, None] * stride_out_m + rn[None, :] * stride_out_n
+        input_offset = rm[:, None].to(tl.int64) * stride_in_m + rn[None, :] * stride_in_n
+        output_offset = rm[:, None].to(tl.int64) * stride_out_m + rn[None, :] * stride_out_n
 
         acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
 
@@ -509,7 +509,7 @@ def persistent_all_reduce_ring(
 
                 rn = rn_base + tl.arange(0, BLOCK_SIZE_N)
                 mask = (rm[:, None] < M) & (rn[None, :] < N)
-                tile_offset = rm[:, None] * stride_in_m + rn[None, :] * stride_in_n
+                tile_offset = rm[:, None].to(tl.int64) * stride_in_m + rn[None, :] * stride_in_n
 
                 local_tile = tl.load(input_ptr + tile_offset, mask=mask, other=0)
                 acc = local_tile.to(acc_dtype)
@@ -643,8 +643,8 @@ def persistent_all_reduce_two_shot(
         rm = tl.max_contiguous(tl.multiple_of(rm, BLOCK_SIZE_M), BLOCK_SIZE_M)
         rn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_SIZE_N), BLOCK_SIZE_N)
 
-        input_offset = rm[:, None] * stride_in_m + rn[None, :] * stride_in_n
-        output_offset = rm[:, None] * stride_out_m + rn[None, :] * stride_out_n
+        input_offset = rm[:, None].to(tl.int64) * stride_in_m + rn[None, :] * stride_in_n
+        output_offset = rm[:, None].to(tl.int64) * stride_out_m + rn[None, :] * stride_out_n
 
         base_ptr = input_ptr + input_offset
         out_ptr = output_ptr + output_offset

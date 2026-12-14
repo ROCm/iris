@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 
 import iris
+from iris.device import sdma_utils
 
 pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("xio") is None,
@@ -220,6 +221,78 @@ def test_copy_engine_host_put_loopback():
     assert completion_flag.item() == 1
     assert torch.allclose(dst, expected)
 
+    del shmem
+
+
+def _host_tile_case(shmem):
+    """A 64x96 source matrix, a zeroed destination, and a translator to the peer rank."""
+    rank = shmem.get_rank()
+    remote_rank = 1 - rank
+    src = shmem.zeros((64, 96), device="cuda", dtype=torch.float32)
+    src.copy_(torch.arange(src.numel(), dtype=torch.float32, device=src.device).reshape(src.shape))
+    dst = shmem.zeros((64, 96), device="cuda", dtype=torch.float32)
+    flag = shmem.zeros(1, device="cuda", dtype=torch.int32)
+    shmem.barrier()
+    return rank, remote_rank, src, dst, flag, lambda ptr: shmem.heap.translate(ptr, rank, remote_rank)
+
+
+def test_copy_engine_host_put_tile():
+    """A strided sub-tile lands at the same offset on the peer, and nothing else is written."""
+    shmem = iris.iris(1 << 22, engines=("sdma",))
+    _require_two_ranks(shmem)
+    rank, remote_rank, src, dst, flag, to_peer = _host_tile_case(shmem)
+
+    if rank == 0:
+        shmem.put_tile(
+            src[16, 24].data_ptr(),
+            to_rank=remote_rank,
+            dst_addr=to_peer(dst[16, 24].data_ptr()),
+            data_size=src.element_size(),
+            tile_height=32,
+            tile_width=48,
+            src_stride=src.stride(0),
+            dst_stride=dst.stride(0),
+            signal_flag=to_peer(flag.data_ptr()),
+        )
+    shmem.barrier()
+
+    if rank == 1:
+        expected = torch.zeros_like(dst)
+        expected[16:48, 24:72] = src[16:48, 24:72]
+        assert flag.item() == 1
+        torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+    shmem.barrier()
+    del shmem
+
+
+def test_copy_engine_host_put_tiles():
+    """Two tiles of different shapes in one batch, then one signal."""
+    shmem = iris.iris(1 << 22, engines=("sdma",))
+    _require_two_ranks(shmem)
+    rank, remote_rank, src, dst, flag, to_peer = _host_tile_case(shmem)
+    corners, shapes = [(0, 0), (40, 64)], [(8, 16), (24, 32)]
+
+    if rank == 0:
+        shmem.put_tiles(
+            [src[r, c].data_ptr() for r, c in corners],
+            to_rank=remote_rank,
+            dst_addrs=[to_peer(dst[r, c].data_ptr()) for r, c in corners],
+            data_size=src.element_size(),
+            tile_heights=[h for h, _ in shapes],
+            tile_widths=[w for _, w in shapes],
+            src_strides=[src.stride(0)] * 2,
+            dst_strides=[dst.stride(0)] * 2,
+            signal_flag=to_peer(flag.data_ptr()),
+        )
+    shmem.barrier()
+
+    if rank == 1:
+        expected = torch.zeros_like(dst)
+        for (r, c), (h, w) in zip(corners, shapes):
+            expected[r : r + h, c : c + w] = src[r : r + h, c : c + w]
+        assert flag.item() == 1
+        torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+    shmem.barrier()
     del shmem
 
 
@@ -707,6 +780,75 @@ def test_copy_engine_multi_block_concurrent(num_blocks):
         assert torch.allclose(dst, expected)
         # Check all blocks signaled
         assert torch.all(counters == 1).item()
+
+    shmem.barrier()
+    del shmem
+
+
+@triton.jit
+def _copy_engine_ring_wrap_kernel(
+    src,
+    dst,
+    from_rank: tl.constexpr,
+    to_rank: tl.constexpr,
+    heap_bases,
+    copy_engine_ctx,
+    elements_per_block,
+):
+    # One single-element linear copy per command, so every command is checked individually.
+    for i in range(elements_per_block):
+        offsets = tl.program_id(0) * elements_per_block + i + tl.arange(0, 1)
+        iris.put(
+            src + offsets,
+            dst + offsets,
+            from_rank,
+            to_rank,
+            heap_bases,
+            copy_engine_ctx=copy_engine_ctx,
+            use_copy_engine=True,
+            contiguous_copy=True,
+        )
+    iris.quiet(copy_engine_ctx, to_rank)
+
+
+def test_copy_engine_ring_wrap():
+    """Concurrent workgroups wrap the device queue's ring three times.
+
+    Commands are 28-byte linear copies, which do not divide the 8 MiB ring (8 MiB mod 28 = 12), so at most one of
+    the three wraps can land on a command boundary: real commands straddle the end of the ring. Once the ring has
+    filled, reservations also have to refresh the cached HW read index.
+    """
+    shmem = iris.iris(1 << 24, engines=("sdma",))
+    _require_two_ranks(shmem)
+    sdma_ep = sdma_utils.bind_sdma_ep()
+
+    rank = shmem.get_rank()
+    remote_rank = 1 - rank
+    num_blocks = 8
+    command_bytes = sdma_ep.COPY_LINEAR_COMMAND_BYTES
+    assert sdma_ep.SDMA_QUEUE_SIZE % command_bytes != 0
+    elements_per_block = 3 * sdma_ep.SDMA_QUEUE_SIZE // (command_bytes * num_blocks) + 1
+    num_elements = num_blocks * elements_per_block
+
+    src = _allocate_symmetric_range(shmem, num_elements, torch.float32)
+    dst = shmem.zeros(num_elements, device="cuda", dtype=torch.float32)
+    shmem.barrier()
+
+    if rank == 0:
+        _copy_engine_ring_wrap_kernel[(num_blocks,)](
+            src,
+            dst,
+            rank,
+            remote_rank,
+            shmem.get_heap_bases(),
+            shmem.get_copy_engine_ctx(),
+            elements_per_block,
+        )
+
+    shmem.barrier()
+
+    if rank == 1:
+        assert torch.equal(dst, _make_expected(num_elements, torch.float32, dst.device))
 
     shmem.barrier()
     del shmem

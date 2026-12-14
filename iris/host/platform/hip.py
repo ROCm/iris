@@ -2,6 +2,7 @@
 # Copyright (c) 2025-2026 Advanced Micro Devices, Inc. All rights reserved.
 
 import ctypes
+import functools
 import logging
 import numpy as np
 import torch
@@ -150,6 +151,7 @@ def get_cu_count(device_id=None):
     return cu_count.value
 
 
+@functools.lru_cache(maxsize=None)
 def get_rocm_version():
     if not _is_amd_backend:
         # Not applicable for CUDA
@@ -212,10 +214,8 @@ def get_arch_string(device_id=None):
         return f"sm_{props.major}{props.minor}"
 
 
-def get_num_xcc(device_id=None):
-    if device_id is None:
-        device_id = get_device_id()
-
+@functools.lru_cache(maxsize=None)
+def _get_num_xcc_cached(device_id):
     if not _is_amd_backend:
         # XCC is AMD-specific, return 1 for CUDA
         return 1
@@ -227,6 +227,13 @@ def get_num_xcc(device_id=None):
     xcc_count = ctypes.c_int()
     gpu_try(gpu_runtime.hipDeviceGetAttribute(ctypes.byref(xcc_count), hipDeviceAttributeNumberOfXccs, device_id))
     return xcc_count.value
+
+
+def get_num_xcc(device_id=None):
+    # Resolve before caching so the key is the current device, not None.
+    if device_id is None:
+        device_id = get_device_id()
+    return _get_num_xcc_cached(device_id)
 
 
 def malloc_fine_grained(size):
@@ -489,6 +496,7 @@ def get_address_range(ptr):
 hipMemAllocationTypePinned = 0x1
 hipMemHandleTypePosixFileDescriptor = 0x1
 hipMemLocationTypeDevice = 0x1
+hipMemAllocationGranularityMinimum = 0x0
 hipMemAllocationGranularityRecommended = 0x1
 hipMemAccessFlagsProtReadWrite = 0x3
 
@@ -534,7 +542,13 @@ class hipMemAccessDesc(ctypes.Structure):
 
 def get_allocation_granularity(device_id):
     """
-    Get the allocation granularity for VMem allocations on a device.
+    Get the minimum allocation granularity for VMem allocations on a device.
+
+    This is the smallest size and alignment hipMemCreate and hipMemMap accept.
+    It is not the recommended granularity: from HIP 7.16 (ROCm 10.x) the
+    recommended value is 2 MiB, while the minimum stays 4 KiB. Rounding to
+    the recommended value would make every allocation, and every small heap,
+    cost at least 2 MiB. Before HIP 7.16 the two were equal.
 
     Args:
         device_id: Device ID
@@ -560,7 +574,7 @@ def get_allocation_granularity(device_id):
         gpu_runtime.hipMemGetAllocationGranularity(
             ctypes.byref(granularity),
             ctypes.byref(prop),
-            hipMemAllocationGranularityRecommended,
+            hipMemAllocationGranularityMinimum,
         )
     )
 

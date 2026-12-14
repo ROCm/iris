@@ -142,30 +142,35 @@ class OpsNamespace:
         """
         return matmul_all_gather(self._shmem, output_tensor, A, B, bias, async_op, config, workspace)
 
-    def matmul_reduce_scatter(self, output_tensor, A, B, bias=None, async_op=False, config=None, workspace=None):
+    def matmul_reduce_scatter(self, output_tensor, A, B, async_op=False, config=None, workspace=None):
         """
         Fused matrix multiplication and reduce-scatter.
 
-        Computes: output = reduce_scatter(A @ B + bias) along N dimension
+        Computes ``A @ B`` on every rank and gives rank ``r`` rows ``[r * M / W, (r + 1) * M / W)``
+        of their sum over the ``W`` ranks, like ``torch.distributed.reduce_scatter_tensor`` of
+        ``A @ B``. ``M`` must be a multiple of ``W``.
 
         Args:
-            output_tensor: Output tensor (M, N_local) where N_local = N / world_size
+            output_tensor: Output tensor (M / world_size, N)
             A: Input matrix A (M, K)
             B: Input matrix B (K, N)
-            bias: Optional bias vector (M,) or (N,)
             async_op: If False, performs barrier at end
-            config: Optional FusedConfig for tuning
-            workspace: Optional pre-allocated workspace
+            config: Optional FusedConfig for tuning; ``engine`` picks compute units or SDMA
+            workspace: Optional workspace from an earlier call (reuse it: a new one synchronizes ranks)
 
         Returns:
             workspace: Updated workspace object
 
         Example:
-            >>> N_local = N // world_size
-            >>> output = shmem.zeros((M, N_local), dtype=torch.float16)
-            >>> shmem.ops.matmul_reduce_scatter(output, A, B)
+            >>> output = shmem.zeros((M // world_size, N), dtype=torch.float16)
+            >>> workspace = shmem.ops.matmul_reduce_scatter(output, A, B)
+            >>> shmem.ops.matmul_reduce_scatter(output, A, B, workspace=workspace)
+
+            >>> # Move the partials with the SDMA copy engines (context created with engines=("sdma",))
+            >>> config = FusedConfig(engine="sdma", block_size_m=256, block_size_n=256)
+            >>> workspace = shmem.ops.matmul_reduce_scatter(output, A, B, config=config)
         """
-        return matmul_reduce_scatter(self._shmem, output_tensor, A, B, bias, async_op, config, workspace)
+        return matmul_reduce_scatter(self._shmem, output_tensor, A, B, async_op, config, workspace)
 
 
 # Export public API
