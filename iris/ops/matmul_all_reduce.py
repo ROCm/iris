@@ -264,9 +264,7 @@ def _matmul_all_reduce_reduce_scatter_kernel(
     C,
     inbox,
     arrivals,
-    exit_arrivals,
     expected_arrivals,
-    generation,
     M,
     N,
     stride_inbox_m,
@@ -281,7 +279,7 @@ def _matmul_all_reduce_reduce_scatter_kernel(
     GROUP_SIZE_M: tl.constexpr,
     NUM_PROGRAMS: tl.constexpr,
 ):
-    """two_shot_row_major: reduce this rank's row shard, all-gather it to every rank, then wait for every rank."""
+    """two_shot_row_major: reduce this rank's row shard and all-gather it to every rank."""
     ctx = iris.DeviceContext.initialize(context_tensor, cur_rank, world_size)
     dst_view = iris.make_tensor_view(C, M, N, stride_cm, stride_cn)
 
@@ -320,9 +318,6 @@ def _matmul_all_reduce_reduce_scatter_kernel(
 
         tile_obj = iris.Tile(pid_m, pid_n, REDUCE_BLOCK_SIZE_M, REDUCE_BLOCK_SIZE_N, acc.to(C.type.element_ty))
         ctx.all_gather(tile_obj, dst_view, dim=0, src_mask=mask)
-
-    # No rank may publish the next call's partials into an inbox that is still being reduced.
-    ctx.exit_barrier(exit_arrivals, exit_arrivals + 1, NUM_PROGRAMS, generation)
 
 
 @triton.jit()
@@ -404,9 +399,7 @@ def _matmul_all_reduce_compact_reduce_kernel(
     C,
     inbox,
     arrivals,
-    exit_arrivals,
     expected_arrivals,
-    generation,
     M,
     N,
     stride_cm,
@@ -426,7 +419,7 @@ def _matmul_all_reduce_compact_reduce_kernel(
     REDUCE_BLOCK_SIZE_M: tl.constexpr,
     REDUCE_BLOCK_SIZE_N: tl.constexpr,
 ):
-    """two_shot_compact: reduce the slots this rank owns, store the sums on every rank, then wait for every rank."""
+    """two_shot_compact: reduce the slots this rank owns and store the sums on every rank."""
     ctx = iris.DeviceContext.initialize(context_tensor, cur_rank, world_size)
     while tl.load(arrivals, cache_modifier=".cv", volatile=True) < expected_arrivals:
         pass
@@ -479,9 +472,6 @@ def _matmul_all_reduce_compact_reduce_kernel(
             for dst_rank in tl.static_range(0, world_size):
                 if dst_rank != cur_rank:
                     ctx.store(out_ptr, result, to_rank=dst_rank, mask=mask, hint=(1, REDUCE_BLOCK_SIZE_N))
-
-    # No rank may publish the next call's partials into an inbox that is still being reduced.
-    ctx.exit_barrier(exit_arrivals, exit_arrivals + 1, REDUCE_NUM_PROGRAMS, generation)
 
 
 def _clamp_block_k_for_shared_memory(block_size_m: int, block_size_n: int, block_size_k: int, dtype) -> int:
@@ -574,7 +564,6 @@ def _two_shot_preamble(shmem, A, B, config, workspace, selector) -> FusedWorkspa
     workspace.launch_params = launch
     workspace.inbox = shmem.zeros(inbox_shape, dtype=A.dtype)
     workspace.arrivals = shmem.zeros((1,), dtype=torch.int32)
-    workspace.exit_arrivals = shmem.zeros((2,), dtype=torch.int32)
     workspace.generation = 0
     # Every rank's counters are zero before any rank signals them.
     shmem.barrier()
@@ -647,9 +636,7 @@ def _launch_two_shot(shmem, C, A, B, config, workspace):
             C,
             workspace.inbox,
             workspace.arrivals,
-            workspace.exit_arrivals,
             expected_arrivals,
-            workspace.generation,
             M,
             N,
             stride_cm,
@@ -717,9 +704,7 @@ def _launch_two_shot(shmem, C, A, B, config, workspace):
         C,
         workspace.inbox,
         workspace.arrivals,
-        workspace.exit_arrivals,
         expected_arrivals,
-        workspace.generation,
         M,
         N,
         stride_inbox_m,
@@ -843,15 +828,18 @@ def matmul_all_reduce(
     - ``two_shot``: picks ``two_shot_compact`` when it avoids duplicate GEMM work, otherwise ``two_shot_row_major``.
 
     The two-shot variants take their tiles from the tritonBLAS selector (see ``matmul_all_reduce_preamble``)
-    rather than from ``config.block_size_*``, and end with a device-side barrier across ranks. Their counters
-    only grow, so pass the returned workspace back in.
+    rather than from ``config.block_size_*``. Their counters only grow, so pass the returned workspace back in.
 
     Args:
         shmem: Iris shmem context
         C: Output tensor (M, N) - will contain reduced result on all ranks
         A: Input matrix A (M, K) - each rank has different data (data-parallel)
         B: Input matrix B (K, N) - replicated across ranks
-        async_op: If False, waits for all ranks to finish before returning. Default: False.
+        async_op: If False (default), end with a barrier across ranks: on the host for ``atomic``, ``spinlock``
+            and ``one_shot``; for the two-shot variants a device-side barrier on the current stream, so work
+            queued after this call runs once every rank is done, but the host does not wait. If True, skip
+            the barrier; the caller must synchronize the ranks, e.g. with ``shmem.device_barrier()``, before
+            reading ``C`` or calling again with the same workspace.
         config: Optional FusedConfig for tuning. If None, uses defaults.
         workspace: Optional pre-allocated workspace. If None, creates new one.
 
@@ -930,9 +918,8 @@ def matmul_all_reduce(
 
     if two_shot:
         _launch_two_shot(shmem, C, A, B, config, workspace)
-        # The kernels already end with a device-side barrier across ranks.
         if not async_op:
-            torch.cuda.synchronize()
+            shmem.device_barrier()
         return workspace
 
     # Get device context for RMA

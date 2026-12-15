@@ -31,8 +31,8 @@ class FusedWorkspace:
         inbox, staging, arrivals, calls, publish_tickets, strip_counters, partition_counters, rs_key:
             buffers and counters of matmul_reduce_scatter (counters only grow, so pass the workspace
             back in)
-        exit_arrivals, launch_params, generation: the two-shot matmul_all_reduce's exit-barrier counters,
-            tiles and grids, and call count; it also uses inbox and arrivals
+        launch_params, generation: the two-shot matmul_all_reduce's tiles and grids, and call count; it also
+            uses inbox and arrivals
 
         prepared: Whether workspace has been initialized for current operation
     """
@@ -58,9 +58,8 @@ class FusedWorkspace:
     rs_key: Optional[tuple] = None
 
     # Two-shot matmul_all_reduce
-    exit_arrivals: Optional[torch.Tensor] = None  # Symmetric: Context.exit_barrier's two counters
     launch_params: Optional[dict] = None  # Tiles and grids picked by the preamble
-    generation: int = 0  # Calls so far; the counters are compared against multiples of it
+    generation: int = 0  # Calls so far; arrivals are compared against multiples of it
 
     # Copy-engine workspace
     completion_signals: Optional[torch.Tensor] = None  # (world_size,) sender-completion slots
@@ -117,7 +116,7 @@ class FusedWorkspace:
         self.inbox = self.staging = self.arrivals = self.calls = self.publish_tickets = None
         self.strip_counters = self.partition_counters = None
         self.rs_key = None
-        self.exit_arrivals = self.launch_params = None
+        self.launch_params = None
         self.generation = 0
         self.completion_signals = None
         self.wave_tile_counts = None

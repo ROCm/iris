@@ -217,7 +217,7 @@ def test_matmul_all_reduce_reuses_workspace(variant):
 
     M, N, K = 1024, 256, 512
     dtype = torch.float16
-    num_calls = 3
+    num_calls = 4
     inputs = [
         (torch.randn(M, K, dtype=dtype, device=f"cuda:{rank}"), torch.randn(K, N, dtype=dtype, device=f"cuda:{rank}"))
         for _ in range(num_calls)
@@ -234,16 +234,22 @@ def test_matmul_all_reduce_reuses_workspace(variant):
     config = FusedConfig(all_reduce_variant=variant)
     workspace = ops.matmul_all_reduce_preamble(shmem, iris_C, iris_A, iris_B, config=config)
 
-    # No host barrier between the calls: only the kernels keep the ranks apart.
-    for call, ((A_local, B), C_ref) in enumerate(zip(inputs, expected)):
+    # Everything is queued on the stream without waiting on the host, and one rank starts each call late,
+    # so only the device barrier that ends each call keeps the others from reading C or refilling the
+    # inboxes too early.
+    results = []
+    for call, (A_local, B) in enumerate(inputs):
         iris_A.copy_(A_local)
         iris_B.copy_(B)
+        if rank == call % world_size:
+            torch.cuda._sleep(1_000_000)
         assert ops.matmul_all_reduce(shmem, iris_C, iris_A, iris_B, config=config, workspace=workspace) is workspace
-        max_diff = torch.abs(iris_C - C_ref).max().item()
-        assert torch.allclose(iris_C, C_ref, atol=0.2, rtol=0.01), (
-            f"Rank {rank}, call {call}: max difference {max_diff}"
-        )
+        results.append(iris_C.clone())
+    torch.cuda.synchronize()
 
+    for call, (C, C_ref) in enumerate(zip(results, expected)):
+        max_diff = torch.abs(C - C_ref).max().item()
+        assert torch.allclose(C, C_ref, atol=0.2, rtol=0.01), f"Rank {rank}, call {call}: max difference {max_diff}"
     assert workspace.generation == num_calls
 
     shmem.barrier()

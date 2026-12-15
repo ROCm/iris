@@ -117,13 +117,6 @@ ctx.load(pointer, from_rank)                         # method on the context
 .. automethod:: iris.mem.triton.context.Context.atomic_max
 ```
 
-## Synchronization
-
-### exit_barrier
-```{eval-rst}
-.. automethod:: iris.mem.triton.context.Context.exit_barrier
-```
-
 ## Collective operations
 
 ### all_reduce_atomic
