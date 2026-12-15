@@ -305,15 +305,10 @@ def build_launch_wave_plan_for_shape(
 class CompactXcdSchedule:
     """Persistent GEMM tile ownership expressed as dense XCD-local slots."""
 
-    num_tiles_m: int
-    num_tiles_n: int
-    total_tiles: int
     launch_grid: int
     wave_size: int
-    num_xcds: int
     programs_per_xcd: int
     slots_per_xcd: int
-    num_waves: int
     chunk_size: int
     tiles_by_xcd_wave: tuple[tuple[tuple[int, ...], ...], ...]
 
@@ -365,15 +360,10 @@ def build_compact_xcd_schedule(
                 raise ValueError(f"XCD {xcd_id} wave {wave_id} does not occupy a dense compact slot run")
 
     return CompactXcdSchedule(
-        num_tiles_m=num_tiles_m,
-        num_tiles_n=num_tiles_n,
-        total_tiles=total_tiles,
         launch_grid=launch_grid,
         wave_size=wave_size,
-        num_xcds=num_xcds,
         programs_per_xcd=programs_per_xcd,
         slots_per_xcd=slots_per_xcd,
-        num_waves=num_waves,
         chunk_size=chunk_size,
         tiles_by_xcd_wave=tuple(tuple(tuple(wave) for wave in xcd) for xcd in tiles),
     )

@@ -32,7 +32,6 @@ from iris.host.tracing.kernel_artifacts import iris_launch
 
 _TWO_SHOT_VARIANTS = ("two_shot", "two_shot_row_major", "two_shot_compact")
 _COMPACT_AUTO_MAX_M = 512
-_MAX_GEMM_SHARED_BYTES = 64 * 1024
 _REDUCE_NUM_SMS = 64
 _REDUCE_BLOCK_SIZE_M = 32
 _REDUCE_BLOCK_SIZE_N = 64
@@ -474,17 +473,6 @@ def _matmul_all_reduce_compact_reduce_kernel(
                     ctx.store(out_ptr, result, to_rank=dst_rank, mask=mask, hint=(1, REDUCE_BLOCK_SIZE_N))
 
 
-def _clamp_block_k_for_shared_memory(block_size_m: int, block_size_n: int, block_size_k: int, dtype) -> int:
-    """Largest power-of-two K tile (at least 16) that keeps the A and B tiles within the GEMM's shared memory."""
-    element_size = torch.empty((), dtype=dtype).element_size()
-    max_block_k = _MAX_GEMM_SHARED_BYTES // ((block_size_m + block_size_n) * element_size)
-    if block_size_k <= max_block_k:
-        return block_size_k
-    if max_block_k < 16:
-        return max(1, max_block_k)
-    return max(16, min(block_size_k, 1 << (max_block_k.bit_length() - 1)))
-
-
 def _resolve_two_shot_variant(variant: str, M: int, world_size: int, block_size_m: int, num_xcds: int) -> str:
     """Resolve ``two_shot`` to compact ownership only when it eliminates meaningful duplicate GEMM work."""
     if variant != "two_shot":
@@ -506,7 +494,7 @@ def _two_shot_preamble(shmem, A, B, config, workspace, selector) -> FusedWorkspa
         selector = _make_matmul_selector(M, N, K, A.dtype, B.dtype, A.dtype, A.device, streamk=False)
     block_size_m = selector.block_m
     block_size_n = selector.block_n
-    block_size_k = _clamp_block_k_for_shared_memory(block_size_m, block_size_n, selector.block_k, A.dtype)
+    block_size_k = selector.block_k
     group_size_m = selector.group_m
     num_tiles_m = ceil_div(M, block_size_m)
     num_tiles_n = ceil_div(N, block_size_n)
