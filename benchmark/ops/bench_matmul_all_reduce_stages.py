@@ -63,6 +63,11 @@ def fused_gemm_allreduce(state, ctx):
     bm, bn = state["bm"], state["bn"]
     K_local = K_global // ctx.get_num_ranks()
 
+    # The two-shot variants take their tiles from the tritonBLAS selector
+    if variant == "two_shot" and (bm, bn) != (32, 64):
+        state.skip("two_shot ignores bm and bn")
+        return
+
     # Skip configs where block > problem size
     if bm > M:
         state.skip(f"bm={bm} > M={M}")
@@ -89,7 +94,6 @@ def fused_gemm_allreduce(state, ctx):
     state.set_flops(2 * M * N * K_local)
 
     def _run():
-        workspace.prepared = False
         ctx.ops.matmul_all_reduce(C, A, B, config=config, workspace=workspace)
 
     def _preamble():

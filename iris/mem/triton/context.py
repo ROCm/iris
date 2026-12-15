@@ -841,7 +841,7 @@ class Context:
                     self.store(dst_tile_ptr, result, to_rank=dest_rank, mask=mask, hint=(1, tile.block_n))
 
     @triton.jit
-    def all_gather(self, tile: Tile, dst_view: TensorView, dim: tl.constexpr):
+    def all_gather(self, tile: Tile, dst_view: TensorView, dim: tl.constexpr, src_mask=None):
         """
         Tile-level all-gather operation.
 
@@ -851,6 +851,7 @@ class Context:
             tile: Tile with position, dimensions, and computed data.
             dst_view: TensorView for destination (full gathered size).
             dim: Dimension to gather along (0 for rows, 1 for columns).
+            src_mask: Optional mask for valid source elements in tile.data.
         """
         if dim == 0:
             M_local = dst_view.M // self.world_size
@@ -858,11 +859,11 @@ class Context:
             N_local = dst_view.N // self.world_size
 
         if dim == 0:
-            dst_ptr, combined_mask = dst_view.offset_tile_ptr(tile, offset_m=self.rank * M_local, src_mask=None)
+            dst_ptr, combined_mask = dst_view.offset_tile_ptr(tile, offset_m=self.rank * M_local, src_mask=src_mask)
         else:
-            dst_ptr, combined_mask = dst_view.offset_tile_ptr(tile, offset_n=self.rank * N_local, src_mask=None)
+            dst_ptr, combined_mask = dst_view.offset_tile_ptr(tile, offset_n=self.rank * N_local, src_mask=src_mask)
 
-        for dest_rank in range(self.world_size):
+        for dest_rank in tl.static_range(self.world_size):
             self.store(dst_ptr, tile.data, to_rank=dest_rank, mask=combined_mask, hint=(1, tile.block_n))
 
     @triton.jit

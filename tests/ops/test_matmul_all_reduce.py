@@ -38,6 +38,8 @@ import iris.ops as ops
         # "spinlock",
         "one_shot",
         "two_shot",
+        "two_shot_row_major",
+        "two_shot_compact",
     ],
 )
 def test_matmul_all_reduce(dtype, atol, rtol, M, N, K, variant):
@@ -49,6 +51,8 @@ def test_matmul_all_reduce(dtype, atol, rtol, M, N, K, variant):
     shmem = iris.iris(heap_size)
     rank = shmem.get_rank()
     world_size = shmem.get_num_ranks()
+    if variant == "two_shot_compact" and iris.hip.get_num_xcc() != world_size:
+        pytest.skip("two_shot_compact needs one rank per XCD")
 
     # Create input matrices
     A_local = torch.randn(M, K, dtype=dtype, device=f"cuda:{rank}")
@@ -189,6 +193,64 @@ def test_matmul_all_reduce_lock_too_small():
     config_small = FusedConfig(block_size_m=64, block_size_n=64, block_size_k=32, all_reduce_variant=variant)
     with pytest.raises(ValueError, match="Lock array too small"):
         ops.matmul_all_reduce(shmem, iris_C, iris_A, iris_B, config=config_small, workspace=workspace)
+
+    shmem.barrier()
+    del shmem
+    import gc
+
+    gc.collect()
+
+
+@pytest.mark.parametrize("variant", ["two_shot_row_major", "two_shot_compact"])
+def test_matmul_all_reduce_reuses_workspace(variant):
+    """Back-to-back calls on one workspace, whose counters keep growing, each get their own sum."""
+    if not dist.is_initialized():
+        pytest.skip("torch.distributed not initialized")
+
+    shmem = iris.iris(2**33)
+    rank = shmem.get_rank()
+    world_size = shmem.get_num_ranks()
+    if variant == "two_shot_compact" and iris.hip.get_num_xcc() != world_size:
+        pytest.skip("two_shot_compact needs one rank per XCD")
+
+    from iris.ops.config import FusedConfig
+
+    M, N, K = 1024, 256, 512
+    dtype = torch.float16
+    num_calls = 4
+    inputs = [
+        (torch.randn(M, K, dtype=dtype, device=f"cuda:{rank}"), torch.randn(K, N, dtype=dtype, device=f"cuda:{rank}"))
+        for _ in range(num_calls)
+    ]
+    expected = []
+    for A_local, B in inputs:
+        C_ref = torch.matmul(A_local, B)
+        dist.all_reduce(C_ref, op=dist.ReduceOp.SUM)
+        expected.append(C_ref)
+
+    iris_A = shmem.zeros((M, K), dtype=dtype)
+    iris_B = shmem.zeros((K, N), dtype=dtype)
+    iris_C = shmem.zeros((M, N), dtype=dtype)
+    config = FusedConfig(all_reduce_variant=variant)
+    workspace = ops.matmul_all_reduce_preamble(shmem, iris_C, iris_A, iris_B, config=config)
+
+    # Everything is queued on the stream without waiting on the host, and one rank starts each call late,
+    # so only the device barrier that ends each call keeps the others from reading C or refilling the
+    # inboxes too early.
+    results = []
+    for call, (A_local, B) in enumerate(inputs):
+        iris_A.copy_(A_local)
+        iris_B.copy_(B)
+        if rank == call % world_size:
+            torch.cuda._sleep(1_000_000)
+        assert ops.matmul_all_reduce(shmem, iris_C, iris_A, iris_B, config=config, workspace=workspace) is workspace
+        results.append(iris_C.clone())
+    torch.cuda.synchronize()
+
+    for call, (C, C_ref) in enumerate(zip(results, expected)):
+        max_diff = torch.abs(C - C_ref).max().item()
+        assert torch.allclose(C, C_ref, atol=0.2, rtol=0.01), f"Rank {rank}, call {call}: max difference {max_diff}"
+    assert workspace.generation == num_calls
 
     shmem.barrier()
     del shmem

@@ -34,7 +34,10 @@ class FusedConfig:
         engine: What moves the data. Options: "cu" (compute units), "sdma" (copy engines; needs
                 a context created with engines=("sdma",); matmul_reduce_scatter only). Default: "cu".
         all_reduce_variant: All-reduce algorithm variant. Options: "atomic", "ring",
-                           "one_shot", "two_shot", "spinlock". Default: "two_shot".
+                           "one_shot", "two_shot", "two_shot_row_major", "two_shot_compact",
+                           "spinlock". Default: "two_shot". The two-shot variants of
+                           ``matmul_all_reduce`` take their tiles from the tritonBLAS selector,
+                           not from the block sizes above.
         all_reduce_num_rings: Number of concurrent rings (for ring variant). Default: 1.
 
     Example:
@@ -65,7 +68,7 @@ class FusedConfig:
 
     # CCL-specific parameters
     engine: str = "cu"  # cu, sdma
-    all_reduce_variant: str = "two_shot"  # atomic, ring, one_shot, two_shot, spinlock
+    all_reduce_variant: str = "two_shot"  # atomic, ring, one_shot, two_shot[_row_major|_compact], spinlock
     all_reduce_num_rings: int = 1
 
     def validate(self, world_size: Optional[int] = None):
@@ -97,7 +100,15 @@ class FusedConfig:
             raise ValueError(f"engine must be one of ['cu', 'sdma'], got {self.engine}")
 
         # Validate all_reduce_variant
-        valid_variants = ["atomic", "ring", "one_shot", "two_shot", "spinlock"]
+        valid_variants = [
+            "atomic",
+            "ring",
+            "one_shot",
+            "two_shot",
+            "two_shot_row_major",
+            "two_shot_compact",
+            "spinlock",
+        ]
         if self.all_reduce_variant not in valid_variants:
             raise ValueError(f"all_reduce_variant must be one of {valid_variants}, got {self.all_reduce_variant}")
 

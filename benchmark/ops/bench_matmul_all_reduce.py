@@ -33,7 +33,6 @@ def matmul_all_reduce(state, ctx):
     state.set_flops(2 * M * N * K)
 
     def _run():
-        workspace.prepared = False
         ctx.ops.matmul_all_reduce(C, A, B, config=config, workspace=workspace)
 
     def _preamble():
