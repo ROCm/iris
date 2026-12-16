@@ -1028,7 +1028,7 @@ def test_chunked_reserved_rounds_per_allocation():
     """A list reservation rounds each entry to a granule, so N tiny internal allocations reserve
     N granules -- not one granule for the summed bytes (which would under-reserve)."""
     heap_size = 8 << 20
-    # Two separate tiny control allocations (e.g. barrier flags + SDMA counters). Summed they are
+    # Two separate tiny control allocations. Summed they are
     # far under one granule, but each consumes a whole granule when allocated.
     alloc = _make_chunked(heap_size, reserved_bytes=[8, 8])
     try:
@@ -1207,7 +1207,7 @@ def test_chunked_capacity_report_fields():
     ):
         assert key in stats, f"missing capacity field {key!r}"
 
-    # Iris allocates its device-barrier flags (and SDMA counters, if enabled) as internal control
+    # Iris allocates its device-barrier flags as internal control
     # state. The reservation must cover all of it, so heap_size stays fully usable to the caller.
     assert stats["internal_bytes"] > 0
     assert stats["internal_bytes"] <= stats["reserved_bytes"]
@@ -1275,21 +1275,11 @@ def test_plan_capacity_list_reservation_rounds_per_allocation():
 
 
 def test_internal_reservation_sizes_cover_iris_control_state():
-    """The reservation list Iris hands the heap must include *every* control-state allocation it
-    makes: device-barrier flags always, and the SDMA all-gather counters when SDMA is enabled. The
-    bug this guards: the SDMA counters were omitted from the reservation, so with engines=("sdma",)
-    the last granule of heap_size was silently consumed by Iris. Pure wiring check (no SDMA hardware
-    needed) -- a real engines=("sdma",) run would require rocm-xio, which is unavailable here."""
+    """Only device-barrier flags use the reserved heap. SDMA send counters are local."""
     from iris.host.iris import _internal_reservation_sizes
 
     num_ranks = 8
-    without = _internal_reservation_sizes(num_ranks, sdma_enabled=False)
-    assert without == [num_ranks * num_ranks * torch.int32.itemsize]  # matches _device_barrier_flags int32[R, R]
-
-    with_sdma = _internal_reservation_sizes(num_ranks, sdma_enabled=True)
-    # Enabling SDMA adds exactly one more reserved allocation (int64[R] counters); it never drops the
-    # flags or changes their size. A revert that forgets the SDMA entry makes with_sdma == without.
-    assert with_sdma == without + [num_ranks * torch.int64.itemsize]
+    assert _internal_reservation_sizes(num_ranks) == [num_ranks * num_ranks * torch.int32.itemsize]
 
 
 def test_chunked_oom_message_has_breakdown():

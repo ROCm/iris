@@ -59,6 +59,9 @@ def _gather_and_check(ctx, M, N, dtype, calls=3, async_op=False, config=None, in
         dist.all_gather_into_tensor(ref, inp)
         ctx.barrier()
         ctx.ccl.all_gather(out, inp, async_op=async_op, config=config or Config(engine="sdma"))
+        if async_op:
+            ctx.sdma.wait_sent()
+            ctx.device_barrier()
         torch.cuda.synchronize()
         assert torch.equal(out, ref), f"rank {rank}, call {call}: output differs from all_gather_into_tensor"
     ctx.barrier()
@@ -79,8 +82,47 @@ def test_all_gather_sdma(ctx, dtype, M, N):
 
 
 def test_all_gather_sdma_async(ctx):
-    # async_op skips the trailing barrier: completion is stream-ordered
     _gather_and_check(ctx, 256, 128, torch.float32, calls=5, async_op=True)
+
+
+def test_all_gather_sdma_batched_wait(ctx):
+    world = ctx.get_num_ranks()
+    rank = ctx.get_rank()
+    inputs = torch.empty((3, 1, 1 << 18), dtype=torch.int32, device=ctx.get_device())
+    outputs = [ctx.zeros((world, inputs.size(-1)), dtype=torch.int32) for _ in range(3)]
+    ctx.device_barrier()
+    for i, out in enumerate(outputs):
+        inputs[i].fill_(rank + i)
+        ctx.ccl.all_gather(out, inputs[i], config=Config(engine="sdma"), async_op=True)
+    ctx.sdma.wait_sent()
+    inputs.fill_(EMPTY)  # Separate sources can be reused before the group barrier.
+    ctx.device_barrier()
+    for i, out in enumerate(outputs):
+        expected = torch.arange(world, device=out.device, dtype=out.dtype) + i
+        assert torch.equal(out, expected[:, None].expand_as(out))
+    ctx.barrier()
+
+
+def test_all_gather_sdma_strided_group(ctx):
+    world = ctx.get_num_ranks()
+    if world < 4 or world % 2:
+        pytest.skip("requires two equal groups of at least two ranks")
+    rank = ctx.get_rank()
+    groups = [dist.new_group(list(range(start, world, 2))) for start in range(2)]
+    group = groups[rank % 2]
+    out = ctx.zeros((world // 2, 128), dtype=torch.int32)
+    mine = out[rank // 2 : rank // 2 + 1]
+    for async_op in (False, True):
+        mine.fill_(rank + int(async_op))
+        ctx.device_barrier(group=group)
+        ctx.ccl.all_gather(out, mine, group=group, async_op=async_op, config=Config(engine="sdma"))
+        if async_op:
+            ctx.sdma.wait_sent()
+            ctx.device_barrier(group=group)
+        expected = torch.arange(rank % 2, world, 2, device=out.device, dtype=out.dtype) + int(async_op)
+        assert torch.equal(out, expected[:, None].expand_as(out))
+    ctx.barrier()
+    dist.destroy_process_group(group)
 
 
 def test_all_gather_sdma_input_off_heap(ctx):
@@ -89,7 +131,7 @@ def test_all_gather_sdma_input_off_heap(ctx):
 
 
 def test_all_gather_sdma_after_cu(ctx):
-    # Interleaving with the compute-unit all-gather does not disturb the arrival counters
+    # Interleaving with the compute-unit all-gather does not disturb the send counters
     for engine in ["cu", "sdma", "cu", "sdma"]:
         _gather_and_check(ctx, 64, 64, torch.float32, calls=1, config=Config(engine=engine))
 

@@ -112,19 +112,15 @@ def _require_sdma_visibility(rank_gpus):
         )
 
 
-def _internal_reservation_sizes(num_ranks: int, sdma_enabled: bool) -> list:
+def _internal_reservation_sizes(num_ranks: int) -> list:
     """Byte sizes of the heap allocations Iris makes for its own control state, one entry per
     allocation, so the symmetric heap can reserve exactly that much on top of the caller's heap_size
     and keep heap_size fully usable. Each entry is reserved rounded up to the allocator's allocation
     unit independently (summing first and rounding once would under-reserve by up to a unit per
     allocation). Keep in sync with the ``mark_internal()`` allocations in ``Iris.__init__``:
-    ``_device_barrier_flags`` (always) and the ``_sdma_all_gather_counters`` heap tensor (SDMA only).
+    ``_device_barrier_flags`` is the only such allocation.
     """
-    sizes = [num_ranks * num_ranks * torch.int32.itemsize]  # _device_barrier_flags: int32[R, R]
-    if sdma_enabled:
-        # all_gather(engine="sdma") arrival counters: the heap-resident int64[R] (one per source rank)
-        sizes.append(num_ranks * torch.int64.itemsize)
-    return sizes
+    return [num_ranks * num_ranks * torch.int32.itemsize]
 
 
 class Iris:
@@ -213,7 +209,7 @@ class Iris:
         # Initialize symmetric heap with specified allocator.
         # Reserve room on top of the caller's heap_size for every Iris control-state allocation made
         # below (see _internal_reservation_sizes), so heap_size stays fully usable.
-        internal_reservations = _internal_reservation_sizes(num_ranks, self._sdma_ep is not None)
+        internal_reservations = _internal_reservation_sizes(num_ranks)
         self.rdma = None
         region_provider = None
         if "rdma" in engines:
@@ -259,13 +255,9 @@ class Iris:
         self._sdma_all_gather_counters = None
         if self._sdma_ep is not None:
             self._init_copy_engines(num_ranks)
-            # all_gather(engine="sdma") arrival counters, one per source rank; allocated here since
-            # allocation is collective over all ranks, and a call may come from a subgroup
-            with self.heap.mark_internal():
-                self._sdma_all_gather_counters = (
-                    self.zeros((num_ranks,), dtype=torch.int64),
-                    torch.zeros(num_ranks, dtype=torch.int64, device=self.device),
-                )
+            # Local completed and submitted epochs, indexed by global peer across all groups.
+            self._sdma_all_gather_counters = torch.zeros((2, num_ranks), dtype=torch.int64, device=self.device).unbind()
+        self.sdma = self.SDMA(self)
 
         # Initialize CCL interface
         self.ccl = self.CCL(self)
@@ -1683,9 +1675,8 @@ class Iris:
         ``largest_allocatable_bytes`` are bounded by the VA reservation and growth, not by physical
         HBM, so they can far exceed ``usable_bytes``.
 
-        ``internal_bytes`` counts only the control state allocated at init (the device-barrier flags,
-        plus the SDMA all-gather counters when ``engines=("sdma",)``) -- the allocations covered by
-        the reserved budget. Library workspaces created lazily on first use (e.g. ``TriggeredPlan``
+        ``internal_bytes`` counts only the control state allocated at init (the device-barrier
+        flags) covered by the reserved budget. Library workspaces created lazily on first use (e.g. ``TriggeredPlan``
         gates, the CCL ring buffer, ops locks) are allocated out of the user's usable heap and count
         as ``used_bytes``, not ``internal_bytes``; do not read ``internal_bytes`` as "everything Iris
         owns".
@@ -1764,6 +1755,23 @@ class Iris:
         """
         return self.num_ranks
 
+    class SDMA:
+        def __init__(self, ctx):
+            self._ctx = ctx
+
+        def wait_sent(self):
+            """Queue a wait for all earlier device-initiated SDMA all-gather sends on this context.
+
+            Order submissions and waits on one stream. After this wait, separate input storage
+            can be reused. Every participating rank must then enqueue ``ctx.device_barrier(group=group)``
+            before using the gathered output. Raw SDMA puts and triggered plans have their own completion.
+            """
+            ctx = self._ctx
+            ctx._require_copy_engine()
+            from iris.ccl.sdma.all_gather import wait_sent
+
+            wait_sent[(ctx.get_num_ranks(),)](*ctx._sdma_all_gather_counters, num_warps=1)
+
     class CCL:
         """
         Collective Communication Library (CCL) interface for Iris.
@@ -1830,8 +1838,9 @@ class Iris:
                 input_tensor: Input tensor of shape (M, N) - local rank's data to send
                 group: ProcessGroup or None. If None, uses all ranks in shmem context.
                        Default: None.
-                async_op: If False, performs a barrier at the end. If True, returns immediately.
-                          Default: False.
+                async_op: If False (default), enqueue completion and a device barrier on this stream.
+                          If True, synchronize ranks before consuming output. For SDMA, enqueue
+                          ``ctx.sdma.wait_sent()`` before ``ctx.device_barrier(group=group)`` on every rank.
                 config: Config instance with kernel parameters (default: None).
                         If None, uses default Config values.
 
