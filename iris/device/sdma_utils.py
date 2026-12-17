@@ -95,7 +95,7 @@ def acquire(
 
     Based on ReserveQueueSpace from anvil_device.hpp.
     """
-    base = tl.zeros([], dtype=tl.uint64)
+    base = tl.cast(0, tl.uint64)
     stop_loop = False
     while not stop_loop:
         base = tl.load(cached_write_ptr, volatile=True)
@@ -173,7 +173,7 @@ def quiet(read_ptr, cached_write_ptr: tl.pointer_type(tl.uint64)):
 @triton.jit
 def place_nop_packet(queue_ptr_u32, offset_bytes: tl.uint64, padding_bytes):
     """Place a NOP (no operation) packet for ring buffer padding."""
-    num_padding_dwords = (padding_bytes // 4).to(tl.int32)
+    num_padding_dwords = tl.cast(padding_bytes // 4, tl.int32)
     for i in range(num_padding_dwords):
         if i == 0:
             value = ((num_padding_dwords - 1) & 0xFFFF) << 16
@@ -188,6 +188,15 @@ def place_nop_packet(queue_ptr_u32, offset_bytes: tl.uint64, padding_bytes):
 # uncached ring each (~6.7 us for a 112-byte copy + atomic). submit() still waits for the packet to land before it
 # bumps the write pointer. Packet tensors are the smallest power of 2 that holds the packet (Triton tensor shapes
 # must be powers of 2); _store_packet masks off the extra elements. Dwords that are never set stay 0.
+@triton.jit
+def _empty_packet(N: tl.constexpr, indices):
+    # Gluon supplies indices with an explicit layout. Preserve that layout for the packet.
+    if indices is None:
+        return tl.arange(0, N), tl.zeros([N], dtype=tl.uint32)
+    else:
+        return indices, (indices * 0).to(tl.uint32)
+
+
 @triton.jit
 def _packet_dword(pkt, idx, i: tl.constexpr, value):
     """Set dword ``i`` of the packet tensor ``pkt`` to ``value``."""
@@ -213,10 +222,11 @@ def _store_packet(queue_ptr_u32, offset_bytes: tl.uint64, pkt, idx, num_dwords: 
 
 
 @triton.jit
-def place_copy_packet(queue_ptr_u32, offset_bytes: tl.uint64, size_bytes: tl.uint32, src_ptr_val, dst_ptr_val):
+def place_copy_packet(
+    queue_ptr_u32, offset_bytes: tl.uint64, size_bytes: tl.uint32, src_ptr_val, dst_ptr_val, _idx=None
+):
     """Place a SDMA_PKT_COPY_LINEAR packet for 1D linear memory copy."""
-    idx = tl.arange(0, 8)
-    pkt = tl.zeros([8], dtype=tl.uint32)
+    idx, pkt = _empty_packet(8, _idx)
     # offset 0: op + sub_op
     pkt = _packet_dword(pkt, idx, 0, 1)
     # offset 1: count
@@ -274,6 +284,7 @@ def place_atomic_packet(
     OP: tl.constexpr,
     RETURN: tl.constexpr = False,
     IS_64_BIT: tl.constexpr = False,
+    _idx=None,
 ):
     """
     Place a SDMA_PKT_ATOMIC packet for atomic memory operations.
@@ -287,8 +298,7 @@ def place_atomic_packet(
         OP = OP | (0x1 << 5)
     if not RETURN:
         OP = OP | (0x1 << 6)
-    idx = tl.arange(0, 8)
-    pkt = tl.zeros([8], dtype=tl.uint32)
+    idx, pkt = _empty_packet(8, _idx)
     pkt = _packet_dword(pkt, idx, 0, ((OP & 0x7F) << 25) | (0xA & 0xFF))
     # offset 1: dst address 31:0
     pkt = _packet_dword(pkt, idx, 1, dst_ptr_val.to(tl.uint32))
@@ -303,7 +313,7 @@ def place_atomic_packet(
     pkt = _packet_dword(pkt, idx, 5, comp_data)
     # offset 6: compare data 63:32 (left 0 for 32-bit)
     if IS_64_BIT:
-        pkt = _packet_dword(pkt, idx, 6, comp_data >> 32)
+        pkt = _packet_dword(pkt, idx, 6, tl.cast(comp_data, tl.uint64) >> 32)
     # offset 7: loop timer + loop interval (left 0)
 
     # Write all 8 dwords with one store
@@ -340,6 +350,7 @@ def place_poll_regmem_packet(
     expected_value,
     interval: tl.constexpr = 10,
     retry_count: tl.constexpr = 0xFFF,
+    _idx=None,
 ):
     """
     Place a SDMA_PKT_POLL_REGMEM packet for memory polling.
@@ -349,8 +360,7 @@ def place_poll_regmem_packet(
     header = ((1 & 0x1) << 31) | ((5 & 0x7) << 28) | (8 & 0xFF)
     dw5 = ((retry_count & 0xFFF) << 16) | (interval & 0xFFFF)
 
-    idx = tl.arange(0, 8)
-    pkt = tl.zeros([8], dtype=tl.uint32)
+    idx, pkt = _empty_packet(8, _idx)
     pkt = _packet_dword(pkt, idx, 0, header)
     pkt = _packet_dword(pkt, idx, 1, flag_ptr_val.to(tl.uint32))
     pkt = _packet_dword(pkt, idx, 2, (flag_ptr_val.to(tl.uint64) >> 32).to(tl.uint32))
@@ -376,6 +386,7 @@ def place_sub_window_copy_packet(
     src_y: tl.uint32,
     dst_x: tl.uint32,
     dst_y: tl.uint32,
+    _idx=None,
 ):
     """
     Place a SDMA_PKT_LINEAR_LARGE_SUB_WINDOW_COPY packet for 2D tile transfer.
@@ -396,8 +407,7 @@ def place_sub_window_copy_packet(
         dst_x: Destination X offset in bytes
         dst_y: Destination Y offset in rows
     """
-    idx = tl.arange(0, 32)
-    pkt = tl.zeros([32], dtype=tl.uint32)
+    idx, pkt = _empty_packet(32, _idx)
 
     # DW 0: Header (op=1, sub_op=0x24)
     # op[7:0] = 1 (SDMA_OP_COPY), sub_op[15:8] = 0x24 (SDMA_SUBOP_COPY_LINEAR_SUB_WINDOW)
