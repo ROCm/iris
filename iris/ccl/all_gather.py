@@ -47,34 +47,26 @@ def all_gather(output_tensor, input_tensor, ctx, group=None, async_op=False, con
 
     if config.engine == "sdma":
         from iris.ccl.sdma.all_gather import launch
-
-        # The copy engines have no algorithm variants or Gluon kernel
-        if config.use_gluon or config.all_gather_variant is not None:
-            raise ValueError("engine='sdma' does not take use_gluon or all_gather_variant; leave them unset")
-
-        launch(
-            input_tensor, output_tensor, ctx, rank_in_group, rank_global, world_size, rank_start, rank_stride, async_op
-        )
+    elif config.use_gluon and config.all_gather_variant == "tdm":
+        # gfx1250 tensor data movement engine; see gluon/all_gather_tdm.py
+        from iris.ccl.gluon.all_gather_tdm import launch
+    elif config.use_gluon:
+        from iris.ccl.gluon.all_gather import launch
     else:
-        if config.use_gluon and config.all_gather_variant == "tdm":
-            # gfx1250 tensor data movement engine; see gluon/all_gather_tdm.py
-            from iris.ccl.gluon.all_gather_tdm import launch
-        elif config.use_gluon:
-            from iris.ccl.gluon.all_gather import launch
-        else:
-            from iris.ccl.triton.all_gather import launch
+        from iris.ccl.triton.all_gather import launch
 
-        launch(
-            input_tensor,
-            output_tensor,
-            ctx,
-            rank_in_group,
-            rank_global,
-            world_size,
-            rank_start,
-            rank_stride,
-            config,
-        )
+    launch(
+        input_tensor,
+        output_tensor,
+        ctx,
+        rank_in_group,
+        rank_global,
+        world_size,
+        rank_start,
+        rank_stride,
+        config,
+        async_op=async_op,
+    )
 
     if not async_op:
         ctx.device_barrier(group=group)

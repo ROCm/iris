@@ -69,8 +69,23 @@ def sdma_all_gather(
         _wait_sent(sent + peer, target)
 
 
-def launch(input_tensor, output_tensor, ctx, rank_in_group, rank_global, world_size, rank_start, rank_stride, async_op):
+def launch(
+    input_tensor,
+    output_tensor,
+    ctx,
+    rank_in_group,
+    rank_global,
+    world_size,
+    rank_start,
+    rank_stride,
+    config,
+    async_op=False,
+):
     """Submit outgoing slices and optionally wait for sends on this stream."""
+    # The copy engines have no algorithm variants or Gluon kernel
+    if config.use_gluon or config.all_gather_variant is not None:
+        raise ValueError("engine='sdma' does not take use_gluon or all_gather_variant; leave them unset")
+
     ctx._require_copy_engine()
     if not input_tensor.is_contiguous() or not output_tensor.is_contiguous():
         raise ValueError("engine='sdma' needs contiguous input and output tensors")
