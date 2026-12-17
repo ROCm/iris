@@ -236,10 +236,11 @@ def place_copy_packet(queue_ptr_u32, offset_bytes: tl.uint64, size_bytes: tl.uin
 
 
 @triton.jit
-def copy_linear(copy_engine_ctx, to_rank, src, dst, nbytes):
+def copy_linear(copy_engine_ctx, to_rank, src, dst, nbytes, completion=None):
     """
     Queue one COPY_LINEAR of ``nbytes`` from address ``src`` to address ``dst`` on this rank's
     device-initiated queue to ``to_rank``. ``nbytes`` is at most 1 GiB (a 30-bit count on SDMA 4.4).
+    Optionally append a 64-bit increment at ``completion`` on the same queue before ringing.
     """
     handle = queue_ctx(copy_engine_ctx, to_rank)
     queue_ptr_u32 = tl.load(handle + 0).to(tl.pointer_type(tl.uint32))
@@ -250,8 +251,14 @@ def copy_linear(copy_engine_ctx, to_rank, src, dst, nbytes):
     committed_write_ptr = tl.load(handle + 5).to(tl.pointer_type(tl.uint64))
 
     command_in_bytes = sdma_ep.COPY_LINEAR_COMMAND_BYTES
+    if completion is not None:
+        command_in_bytes += sdma_ep.ATOMIC_COMMAND_BYTES
     base = acquire_fadd(read_ptr, cached_write_ptr, command_in_bytes, cached_read_index_slot(handle))
     place_copy_packet(queue_ptr_u32, base, nbytes.to(tl.uint32), src, dst)
+    if completion is not None:
+        place_atomic_add_packet(
+            queue_ptr_u32, base + sdma_ep.COPY_LINEAR_COMMAND_BYTES, completion.to(tl.uint64), 1, True
+        )
     submit(write_ptr, doorbell_ptr, committed_write_ptr, base, base + command_in_bytes)
 
 

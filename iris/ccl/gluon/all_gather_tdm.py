@@ -276,6 +276,7 @@ def launch(
     rank_start,
     rank_stride,
     config,
+    async_op=False,
 ):
     """Launch the TDM all-gather kernel."""
     _check_supported(input_tensor, config)

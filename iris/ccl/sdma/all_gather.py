@@ -13,7 +13,6 @@ import numpy as np
 import triton
 import triton.language as tl
 
-import iris
 from iris.device import sdma_utils
 from iris.host.distributed.helpers import distributed_allgather
 from iris.host.tracing.kernel_artifacts import iris_launch
@@ -24,11 +23,23 @@ MAX_COPY_BYTES = 1 << 30
 
 
 @triton.jit
+def _wait_sent(counter, target):
+    while tl.atomic_add(counter, 0, sem="acquire", scope="sys") < target:
+        pass
+
+
+@triton.jit
+def wait_sent(sent, expected):
+    peer = tl.program_id(0)
+    _wait_sent(sent + peer, tl.load(expected + peer))
+
+
+@triton.jit
 def sdma_all_gather(
     input_ptr,
     slice_ptr,
     nbytes,
-    counters,
+    sent,
     expected,
     heap_bases,
     copy_engine_ctx,
@@ -37,11 +48,9 @@ def sdma_all_gather(
     rank_start: tl.constexpr,
     rank_stride: tl.constexpr,
     MAX_COPY: tl.constexpr,
+    ASYNC_OP: tl.constexpr,
 ):
-    """
-    Program ``i`` sends this rank's slice to its ``i``-th peer and adds 1 to this rank's counter
-    there, then waits until the peer's slice has arrived here and this rank's has arrived there.
-    """
+    """Each program sends to one peer and optionally waits for its local completion."""
     i = tl.program_id(0)
     peer = rank_start + (i + (i >= group_rank).to(tl.int32)) * rank_stride
 
@@ -49,24 +58,34 @@ def sdma_all_gather(
     dst = __translate(slice_ptr, iris_rank, peer, heap_bases).to(tl.uint64)
     # nbytes arrives as i32 when it fits, and an i32 offset would wrap past 2 GiB
     nbytes = tl.cast(nbytes, tl.int64)
-    for start in range(0, nbytes, MAX_COPY):
-        sdma_utils.copy_linear(copy_engine_ctx, peer, src + start, dst + start, tl.minimum(nbytes - start, MAX_COPY))
-    # Runs after the copies on the same queue
-    iris.atomic_add(
-        counters + iris_rank, 1, iris_rank, peer, heap_bases, copy_engine_ctx=copy_engine_ctx, use_copy_engine=True
-    )
-
     target = tl.load(expected + peer) + 1
-    while tl.atomic_add(counters + peer, 0, sem="acquire", scope="sys") < target:
-        pass
-    # This rank's copies to the peer are done, so input may be reused
-    while iris.atomic_add(counters + iris_rank, 0, iris_rank, peer, heap_bases, sem="acquire", scope="sys") < target:
-        pass
     tl.store(expected + peer, target)
+    # Only the last copy needs a completion packet. Queue order covers earlier chunks.
+    last = ((nbytes - 1) // MAX_COPY) * MAX_COPY
+    for start in range(0, last, MAX_COPY):
+        sdma_utils.copy_linear(copy_engine_ctx, peer, src + start, dst + start, tl.full((), MAX_COPY, tl.int64))
+    sdma_utils.copy_linear(copy_engine_ctx, peer, src + last, dst + last, nbytes - last, sent + peer)
+    if not ASYNC_OP:
+        _wait_sent(sent + peer, target)
 
 
-def launch(input_tensor, output_tensor, ctx, rank_in_group, rank_global, world_size, rank_start, rank_stride):
-    """Copy this rank's slice into ``output_tensor``, send it to every peer, and wait for theirs."""
+def launch(
+    input_tensor,
+    output_tensor,
+    ctx,
+    rank_in_group,
+    rank_global,
+    world_size,
+    rank_start,
+    rank_stride,
+    config,
+    async_op=False,
+):
+    """Submit outgoing slices and optionally wait for sends on this stream."""
+    # The copy engines have no algorithm variants or Gluon kernel
+    if config.use_gluon or config.all_gather_variant is not None:
+        raise ValueError("engine='sdma' does not take use_gluon or all_gather_variant; leave them unset")
+
     ctx._require_copy_engine()
     if not input_tensor.is_contiguous() or not output_tensor.is_contiguous():
         raise ValueError("engine='sdma' needs contiguous input and output tensors")
@@ -79,18 +98,18 @@ def launch(input_tensor, output_tensor, ctx, rank_in_group, rank_global, world_s
     mine = output_tensor.view(-1)[rank_in_group * n : (rank_in_group + 1) * n]
     if mine.data_ptr() != input_tensor.data_ptr():
         mine.copy_(input_tensor.view(-1))
-    if world_size == 1:
+    if world_size == 1 or n == 0:
         return
 
     # Counters only grow, by one per call between two ranks, so every group can share them
-    counters, expected = ctx._sdma_all_gather_counters
+    sent, expected = ctx._sdma_all_gather_counters
     iris_launch(
         sdma_all_gather,
         (world_size - 1,),
         input_tensor,
         mine,
         n * input_tensor.element_size(),
-        counters,
+        sent,
         expected,
         ctx.get_heap_bases(),
         ctx.get_copy_engine_ctx(),
@@ -99,6 +118,7 @@ def launch(input_tensor, output_tensor, ctx, rank_in_group, rank_global, world_s
         rank_start,
         rank_stride,
         MAX_COPY_BYTES,
+        async_op,
         num_warps=1,
         algorithm="all_gather",
         rank=rank_global,

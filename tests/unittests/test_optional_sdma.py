@@ -45,6 +45,8 @@ def test_default_context_rejects_sdma_all_gather():
         shmem.ccl.all_gather(out, inp, config=Config(engine="sdma"))
     with pytest.raises(RuntimeError, match=r"engines=\(\"sdma\",\)"):
         shmem.ccl.prepare_all_gather(out)
+    with pytest.raises(RuntimeError, match="SDMA is disabled"):
+        shmem.sdma.wait_sent()
 
 
 def test_default_context_rejects_sdma_matmul_reduce_scatter():

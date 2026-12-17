@@ -11,7 +11,9 @@ the SDMA copy engines moving the data instead of compute units. The context is c
 
 1. **`ctx.ccl.all_gather(out, inp, config=Config(engine="sdma"))`**: the same collective as the
    default compute-unit all-gather (`engine="cu"`). The example runs both and checks them against
-   `torch.distributed.all_gather_into_tensor`.
+   `torch.distributed.all_gather_into_tensor`. With `async_op=True`, every rank must enqueue
+   `ctx.sdma.wait_sent()` followed by `ctx.device_barrier()` on the same stream before using
+   the output. See [SDMA send completion](../../docs/reference/host/ccl.md#sdma-send-completion).
 2. **`ctx.ccl.prepare_all_gather(out, schedule)`** (experimental): a persistent tiled kernel computes
    its rows of `out` (`x * round`) and marks each wave of tiles ready with `TriggeredView.mark_ready`.
    The copy engines send a wave to every peer as soon as all programs have marked it, while the

@@ -174,6 +174,7 @@ def launch(
     rank_start,
     rank_stride,
     config,
+    async_op=False,
 ):
     """Launch the Gluon all-gather kernel."""
     M, N = input_tensor.shape[:2]
