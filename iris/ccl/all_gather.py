@@ -55,29 +55,26 @@ def all_gather(output_tensor, input_tensor, ctx, group=None, async_op=False, con
         launch(
             input_tensor, output_tensor, ctx, rank_in_group, rank_global, world_size, rank_start, rank_stride, async_op
         )
-        if not async_op:
-            ctx.device_barrier(group=group)
-        return
-
-    if config.use_gluon and config.all_gather_variant == "tdm":
-        # gfx1250 tensor data movement engine; see gluon/all_gather_tdm.py
-        from iris.ccl.gluon.all_gather_tdm import launch
-    elif config.use_gluon:
-        from iris.ccl.gluon.all_gather import launch
     else:
-        from iris.ccl.triton.all_gather import launch
+        if config.use_gluon and config.all_gather_variant == "tdm":
+            # gfx1250 tensor data movement engine; see gluon/all_gather_tdm.py
+            from iris.ccl.gluon.all_gather_tdm import launch
+        elif config.use_gluon:
+            from iris.ccl.gluon.all_gather import launch
+        else:
+            from iris.ccl.triton.all_gather import launch
 
-    launch(
-        input_tensor,
-        output_tensor,
-        ctx,
-        rank_in_group,
-        rank_global,
-        world_size,
-        rank_start,
-        rank_stride,
-        config,
-    )
+        launch(
+            input_tensor,
+            output_tensor,
+            ctx,
+            rank_in_group,
+            rank_global,
+            world_size,
+            rank_start,
+            rank_stride,
+            config,
+        )
 
     if not async_op:
         ctx.device_barrier(group=group)
