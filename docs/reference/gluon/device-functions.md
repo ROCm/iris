@@ -16,10 +16,15 @@ Device-side functions provided by Iris Gluon for remote memory operations and at
 
 ## Device-initiated SDMA
 
-Use `from iris.gluon import sdma_utils` inside a program that submits work to a CDNA copy engine.
-Create the Iris context with `engines=("sdma",)` and pass `ctx.get_copy_engine_ctx()` to the kernel.
-The queue selects the destination GPU. The caller supplies the local source address and the
-translated destination address in bytes.
+Use `from iris.gluon import sdma_utils` to drive CDNA copy engines from a Gluon kernel.
+Create the context with `engines=("sdma",)`. Each wave reserves and publishes its own packets.
+`wave_id()` and `lane_id()` return tensors with one element per thread. Wave IDs are repeated
+across the 64 lanes of each wave. Queue pointers, byte counts and addresses must be uniform
+within a wave.
+
+This example uses one CTA with one wave per destination rank, including the local rank.
+Each rank provides a contiguous `src` and a symmetric `dst` with one contiguous slice per source.
+Use a power-of-two group size supported by `num_warps`, such as 2, 4 or 8.
 
 ```python
 from triton.experimental import gluon
@@ -28,33 +33,36 @@ from iris.gluon import sdma_utils
 
 
 @gluon.jit
-def copy_to_peer(queues, src, dst, bases, rank, peer, nbytes):
-    # dst is the local symmetric tensor corresponding to the peer's destination.
+def copy_to_peers(queues, src, dst, bases, rank, nbytes):
+    peer = sdma_utils.wave_id()
     remote = dst.to(gl.uint64) - gl.load(bases + rank) + gl.load(bases + peer)
-    sdma_utils.copy_linear(queues, peer, src.to(gl.uint64), remote, nbytes)
+    sdma_utils.copy_linear(queues, peer, src.to(gl.uint64), remote + rank * nbytes, nbytes)
     handle = sdma_utils.queue_ctx(queues, peer)
     read = gl.load(handle + 1).to(gl.pointer_type(gl.uint64))
     reserved = gl.load(handle + 4).to(gl.pointer_type(gl.uint64))
     sdma_utils.quiet(read, reserved)
 
 
-# Each rank has initialized src and allocated dst on the symmetric heap.
 ctx.device_barrier()
-copy_to_peer[(1,)](ctx.get_copy_engine_ctx(), src, dst, ctx.get_heap_bases(),
-                   ctx.get_rank(), (ctx.get_rank() + 1) % ctx.get_num_ranks(), src.nbytes,
-                   num_warps=1)
+copy_to_peers[(1,)](ctx.get_copy_engine_ctx(), src, dst, ctx.get_heap_bases(),
+                    ctx.get_rank(), src.nbytes, num_warps=ctx.get_num_ranks())
 ctx.device_barrier()
 ```
 
-`copy_linear` submits one contiguous copy of 1 byte through 1 GiB. Keep the source and destination
-alive through completion. The example drains the outgoing queue before the group barrier so that
+`copy_linear` submits a contiguous transfer of 1 byte through 1 GiB per wave. Keep the buffers
+alive through completion. The example drains each outgoing queue before the group barrier so
 each rank can then consume its incoming data.
 
-For batched submission, use `acquire` or `acquire_fadd` to reserve bytes, write packets at consecutive
-byte offsets, then call `submit` once. The emitters support linear and sub-window copies, atomic add
-and compare-and-swap, polling and NOPs. Packet writes wrap at the ring boundary. Each call acts
-once per program, including programs with multiple waves. All waves must reach `submit` together
-because it uses CTA-wide barriers.
+For batched submission, reserve bytes with `acquire` (CAS) or `acquire_fadd`, emit packets at
+consecutive byte offsets, then call `submit` once. The emitters support linear and sub-window
+copies, atomic add and compare-and-swap, polling and NOPs. Packet writes wrap at the ring boundary.
+
+Call the helpers with all lanes of the participating wave converged. Lane zero reserves space
+and broadcasts the base to the wave. After the wave writes its packets, lane zero waits for its
+turn to commit, updates the write pointer and rings the doorbell. Other waves can progress
+independently. If the source is produced by other waves, synchronize those producers before
+issuing the transfer. Passing a scalar peer to a multi-wave kernel submits once per wave to
+that same peer.
 
 ## Memory transfer operations
 

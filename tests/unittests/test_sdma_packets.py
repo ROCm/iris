@@ -304,6 +304,7 @@ def test_packet_is_one_store_instruction(name, launch):
 
 @gluon.jit
 def _gluon_packet(buf, offset, src, dst, OP: gl.constexpr):
+    buf = buf + gl_sdma.wave_id() * (gl_sdma.sdma_ep.SDMA_QUEUE_SIZE // 4)
     pos = offset.to(gl.uint64)
     if OP == "copy":
         gl_sdma.place_copy_packet(buf, pos, 4096, src, dst)
@@ -336,39 +337,47 @@ def test_gluon_packets(op, warps):
         _emit_sub_window[(1,)](ref, src, dst, 256, 64, 1024, 2048)
     else:
         _emit_nop[(1,)](ref, 20)
-    queue = _buffer(sdma_ep.SDMA_QUEUE_SIZE // 4)
+    queue = _buffer(warps * sdma_ep.SDMA_QUEUE_SIZE // 4)
     compiled = _gluon_packet[(1,)](queue, sdma_ep.SDMA_QUEUE_SIZE - 4, src, dst, op, num_warps=warps)
-    assert torch.equal(torch.cat((queue[-1:], queue[:31])), ref)
+    for ring in queue.view(warps, -1):
+        assert torch.equal(torch.cat((ring[-1:], ring[:31])), ref)
     if op != "nop":
         stores = re.findall(r"^\s*((?:global|buffer|flat)_store\w*)", compiled.asm["amdgcn"], flags=re.MULTILINE)
         assert len(stores) == 1
 
 
 @gluon.jit
-def _gluon_reserve(ctx, result):
+def _gluon_reserve(ctx, result, CAS: gl.constexpr):
     handle = gl_sdma.queue_ctx(ctx, 0)
     read = gl.load(handle + 1).to(gl.pointer_type(gl.uint64))
     reserved = gl.load(handle + 4).to(gl.pointer_type(gl.uint64))
     cached = gl_sdma.cached_read_index_slot(handle)
-    base = gl_sdma.acquire(read, reserved, gl_sdma.sdma_ep.COPY_LINEAR_COMMAND_BYTES, cached)
-    gl.store(result, base)
+    size = gl_sdma.sdma_ep.COPY_LINEAR_COMMAND_BYTES
+    if CAS:
+        base = gl_sdma.acquire(read, reserved, size, cached)
+    else:
+        base = gl_sdma.acquire_fadd(read, reserved, size, cached)
+    ready = gl_sdma.can_write_up_to(read, base + size, cached)
+    gl.store(result + gl_sdma.wave_id(), base, mask=ready & (gl_sdma.lane_id() == 0))
 
 
-def test_gluon_reserve_refreshes_cache():
+@pytest.mark.parametrize("cas", [False, True])
+def test_gluon_reserve_refreshes_cache(cas):
     ctx, queue, ptrs = _fake_copy_engine_ctx()
-    start = queue.nbytes - 4
+    start = (1 << 32) - 4  # The reservation carries into the upper half of the write pointer.
     _start_queue_at(ptrs, start)
-    result = torch.empty(1, dtype=torch.int64, device="cuda")
-    _gluon_reserve[(1,)](ctx, result, num_warps=1)
+    result = torch.zeros(1, dtype=torch.int64, device="cuda")
+    _gluon_reserve[(1,)](ctx, result, cas, num_warps=1)
     assert result.item() == start
     assert ptrs[3].item() == start + sdma_ep.COPY_LINEAR_COMMAND_BYTES
     assert ctx[-1].item() == start
 
 
 @gluon.jit
-def _gluon_copy(ctx, src, dst, bases, rank, nbytes, peer):
+def _gluon_copy(ctx, src, dst, bases, rank, nbytes):
+    peer = gl_sdma.wave_id()
     remote = dst.to(gl.uint64) - gl.load(bases + rank) + gl.load(bases + peer)
-    gl_sdma.copy_linear(ctx, peer, src.to(gl.uint64), remote, nbytes)
+    gl_sdma.copy_linear(ctx, peer, src.to(gl.uint64), remote + rank * nbytes, nbytes)
     handle = gl_sdma.queue_ctx(ctx, peer)
     read = gl.load(handle + 1).to(gl.pointer_type(gl.uint64))
     reserved = gl.load(handle + 4).to(gl.pointer_type(gl.uint64))
@@ -377,21 +386,63 @@ def _gluon_copy(ctx, src, dst, bases, rank, nbytes, peer):
 
 def test_gluon_copy_linear():
     ctx = iris.iris(1 << 20, engines=("sdma",))
-    src = torch.arange(4096, dtype=torch.int32, device="cuda")
-    rank = ctx.get_rank()
     world = ctx.get_num_ranks()
-    dst = ctx.zeros(src.shape, dtype=src.dtype)
+    if world not in (1, 2, 4, 8):
+        pytest.skip("one wave per rank requires a supported power-of-two count")
+    src = torch.arange(4096, dtype=torch.int32, device="cuda")
+    dst = ctx.zeros((world, src.numel()), dtype=src.dtype)
+    rank = ctx.get_rank()
     ctx.barrier()
-    _gluon_copy[(1,)](
-        ctx.get_copy_engine_ctx(),
-        src + rank,
-        dst,
-        ctx.get_heap_bases(),
-        rank,
-        src.nbytes,
-        (rank + 1) % world,
-        num_warps=1,
+    kernel = _gluon_copy[(1,)](
+        ctx.get_copy_engine_ctx(), src + rank, dst, ctx.get_heap_bases(), rank, src.nbytes, num_warps=world
     )
     ctx.device_barrier()
-    assert torch.equal(src + ((rank - 1) % world), dst)
+    assert "s_barrier" not in kernel.asm["amdgcn"]
+    assert torch.equal(src[None, :] + torch.arange(world, device="cuda")[:, None], dst)
     ctx.barrier()
+
+
+@gluon.jit
+def _wave_submit(ctx, src, dst, CAS: gl.constexpr):
+    peer = gl_sdma.wave_id()
+    handle = gl_sdma.queue_ctx(ctx, peer)
+    ring = gl.load(handle).to(gl.pointer_type(gl.uint32))
+    read = gl.load(handle + 1).to(gl.pointer_type(gl.uint64))
+    write = gl.load(handle + 2).to(gl.pointer_type(gl.uint64))
+    bell = gl.load(handle + 3).to(gl.pointer_type(gl.uint64))
+    reserved = gl.load(handle + 4).to(gl.pointer_type(gl.uint64))
+    committed = gl.load(handle + 5).to(gl.pointer_type(gl.uint64))
+    cached = gl_sdma.cached_read_index_slot(handle)
+    size = gl_sdma.sdma_ep.COPY_LINEAR_COMMAND_BYTES
+    if CAS:
+        base = gl_sdma.acquire(read, reserved, size, cached)
+    else:
+        base = gl_sdma.acquire_fadd(read, reserved, size, cached)
+    gl_sdma.place_copy_packet(ring, base, 4096, src, dst + peer * 4096)
+    gl_sdma.submit(write, bell, committed, base, base + size)
+
+
+@pytest.mark.parametrize("cas", [False, True])
+def test_wave_submit(cas):
+    waves = 8
+    size = sdma_ep.COPY_LINEAR_COMMAND_BYTES
+    queues = [_fake_copy_engine_ctx() for _ in range(waves)]
+    ctx = torch.stack([entry[0] for entry in queues])
+    for i, (_, _, ptrs) in enumerate(queues):
+        _start_queue_at(ptrs, i * size)
+    kernel = _wave_submit[(1,)](ctx, ADDR, ADDR + 0x1000, cas, num_warps=waves)
+    assert "s_barrier" not in kernel.asm["amdgcn"]
+    for i, (_, ring, ptrs) in enumerate(queues):
+        assert ptrs.tolist() == [i * size] + [(i + 1) * size] * 4
+        expected = _buffer()
+        _emit_copy[(1,)](expected, 4096, ADDR, ADDR + (i + 1) * 0x1000)
+        assert torch.equal(ring[i * 7 : (i + 1) * 7], expected[:7])
+
+    # Wave 1 waits on wave 0's doorbell. A CTA-wide rendezvous between
+    # the commit wait and the doorbell would deadlock this dependency.
+    for i, (_, _, ptrs) in enumerate(queues):
+        _start_queue_at(ptrs, i * size)
+    ctx[1, 5] = ctx[0, 3]
+    _wave_submit[(1,)](ctx, ADDR, ADDR + 0x1000, cas, num_warps=waves)
+    assert queues[0][2][2].item() == 2 * size
+    assert queues[1][2][1].item() == 2 * size

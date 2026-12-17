@@ -246,7 +246,7 @@ def place_copy_packet(
 
 
 @triton.jit
-def copy_linear(copy_engine_ctx, to_rank, src, dst, nbytes, _idx=None):
+def copy_linear(copy_engine_ctx, to_rank, src, dst, nbytes):
     """
     Queue one COPY_LINEAR of ``nbytes`` from address ``src`` to address ``dst`` on this rank's
     device-initiated queue to ``to_rank``. ``nbytes`` is at most 1 GiB (a 30-bit count on SDMA 4.4).
@@ -261,7 +261,7 @@ def copy_linear(copy_engine_ctx, to_rank, src, dst, nbytes, _idx=None):
 
     command_in_bytes = sdma_ep.COPY_LINEAR_COMMAND_BYTES
     base = acquire_fadd(read_ptr, cached_write_ptr, command_in_bytes, cached_read_index_slot(handle))
-    place_copy_packet(queue_ptr_u32, base, tl.cast(nbytes, tl.uint32), src, dst, _idx)
+    place_copy_packet(queue_ptr_u32, base, nbytes.to(tl.uint32), src, dst)
     submit(write_ptr, doorbell_ptr, committed_write_ptr, base, base + command_in_bytes)
 
 
