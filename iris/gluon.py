@@ -11,3 +11,4 @@ Usage::
 
 from iris.mem.gluon.context import Context as IrisDeviceCtx  # noqa: F401
 from iris.mem.gluon.tracing import Tracing as GluonDeviceTracing  # noqa: F401
+from iris.mem.gluon import sdma_utils as sdma_utils

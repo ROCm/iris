@@ -9,9 +9,12 @@ import pytest
 import torch
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 
 import iris
 from iris.device import sdma_utils
+from iris.gluon import sdma_utils as gl_sdma
 
 # The packet emitters read constants from rocm-xio, which only iris.iris() binds otherwise.
 try:
@@ -297,3 +300,98 @@ def test_packet_is_one_store_instruction(name, launch):
         f"the {name} packet is written with {len(stores)} store instructions ({stores}); per-dword .wt stores "
         "serialize on the uncached ring, build the packet with _packet_dword and write it with _store_packet"
     )
+
+
+@gluon.jit
+def _gluon_packet(buf, offset, src, dst, OP: gl.constexpr):
+    pos = offset.to(gl.uint64)
+    if OP == "copy":
+        gl_sdma.place_copy_packet(buf, pos, 4096, src, dst)
+    elif OP == "atomic":
+        gl_sdma.place_atomic_add_packet(buf, pos, dst, 3, True)
+    elif OP == "cas":
+        gl_sdma.place_atomic_cas_packet(buf, pos, dst, 5, 3)
+    elif OP == "poll":
+        gl_sdma.place_poll_regmem_packet(buf, pos, src, 7)
+    elif OP == "tile":
+        gl_sdma.place_sub_window_copy_packet(buf, pos, src, dst, 256, 64, 1024, 2048, 3, 4, 5, 6)
+    else:
+        gl_sdma.place_nop_packet(buf, pos, 20)
+
+
+@pytest.mark.parametrize("warps", [1, 4])
+@pytest.mark.parametrize("op", ["copy", "atomic", "cas", "poll", "tile", "nop"])
+def test_gluon_packets(op, warps):
+    src, dst = ADDR, ADDR + 0x1000
+    ref = _buffer()
+    if op == "copy":
+        _emit_copy[(1,)](ref, 4096, src, dst)
+    elif op == "atomic":
+        _emit_atomic[(1,)](ref, dst, 3, 0, 15, True, True)
+    elif op == "cas":
+        _emit_atomic[(1,)](ref, dst, 3, 5, 8, True, False)
+    elif op == "poll":
+        _emit_poll[(1,)](ref, src, 7)
+    elif op == "tile":
+        _emit_sub_window[(1,)](ref, src, dst, 256, 64, 1024, 2048)
+    else:
+        _emit_nop[(1,)](ref, 20)
+    queue = _buffer(sdma_ep.SDMA_QUEUE_SIZE // 4)
+    compiled = _gluon_packet[(1,)](queue, sdma_ep.SDMA_QUEUE_SIZE - 4, src, dst, op, num_warps=warps)
+    assert torch.equal(torch.cat((queue[-1:], queue[:31])), ref)
+    if op != "nop":
+        stores = re.findall(r"^\s*((?:global|buffer|flat)_store\w*)", compiled.asm["amdgcn"], flags=re.MULTILINE)
+        assert len(stores) == 1
+
+
+@gluon.jit
+def _gluon_reserve(ctx, result):
+    handle = gl_sdma.queue_ctx(ctx, 0)
+    read = gl.load(handle + 1).to(gl.pointer_type(gl.uint64))
+    reserved = gl.load(handle + 4).to(gl.pointer_type(gl.uint64))
+    cached = gl_sdma.cached_read_index_slot(handle)
+    base = gl_sdma.acquire(read, reserved, gl_sdma.sdma_ep.COPY_LINEAR_COMMAND_BYTES, cached)
+    gl.store(result, base)
+
+
+def test_gluon_reserve_refreshes_cache():
+    ctx, queue, ptrs = _fake_copy_engine_ctx()
+    start = queue.nbytes - 4
+    _start_queue_at(ptrs, start)
+    result = torch.empty(1, dtype=torch.int64, device="cuda")
+    _gluon_reserve[(1,)](ctx, result, num_warps=1)
+    assert result.item() == start
+    assert ptrs[3].item() == start + sdma_ep.COPY_LINEAR_COMMAND_BYTES
+    assert ctx[-1].item() == start
+
+
+@gluon.jit
+def _gluon_copy(ctx, src, dst, bases, rank, nbytes, peer):
+    remote = dst.to(gl.uint64) - gl.load(bases + rank) + gl.load(bases + peer)
+    gl_sdma.copy_linear(ctx, peer, src.to(gl.uint64), remote, nbytes)
+    handle = gl_sdma.queue_ctx(ctx, peer)
+    read = gl.load(handle + 1).to(gl.pointer_type(gl.uint64))
+    reserved = gl.load(handle + 4).to(gl.pointer_type(gl.uint64))
+    gl_sdma.quiet(read, reserved)
+
+
+def test_gluon_copy_linear():
+    ctx = iris.iris(1 << 20, engines=("sdma",))
+    src = torch.arange(4096, dtype=torch.int32, device="cuda")
+    rank = ctx.get_rank()
+    world = ctx.get_num_ranks()
+    dst = ctx.zeros(src.shape, dtype=src.dtype)
+    ctx.barrier()
+    _gluon_copy[(1,)](
+        ctx.get_copy_engine_ctx(),
+        src + rank,
+        dst,
+        ctx.get_heap_bases(),
+        rank,
+        src.nbytes,
+        (rank + 1) % world,
+        num_warps=1,
+    )
+    ctx.device_barrier()
+    assert torch.equal(src + ((rank - 1) % world), dst)
+    ctx.barrier()
