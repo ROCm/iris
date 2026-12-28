@@ -109,7 +109,8 @@ def test_all_load_bench_with_validation(dtype):
 
         element_size_bytes = torch.tensor([], dtype=dtype).element_size()
         n_elements = buffer_size // element_size_bytes
-        buffer = shmem.zeros(n_elements, dtype=dtype)
+        # Validation expects ones summed over all ranks.
+        buffer = shmem.ones(n_elements, dtype=dtype)
 
         # Create arguments with validation enabled
         args = {
