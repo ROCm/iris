@@ -168,15 +168,17 @@ def bench_load(
     bandwidth_gbps = shmem.broadcast(bandwidth_gbps, source_rank)
 
     success = True
-    if validate and cur_rank == destination_rank:
+    # The load kernel runs on source_rank and stores into its result buffer.
+    if validate and cur_rank == source_rank:
         if verbose:
             shmem.info("Validating output...")
 
-        expected = torch.arange(n_elements, dtype=dtype, device="cuda")
-        diff_mask = ~torch.isclose(result_buffer, expected, atol=1)
+        # Source buffer is filled with ones, so validation must compare to ones.
+        expected = torch.ones(n_elements, dtype=dtype, device="cuda")
+        diff_mask = ~torch.isclose(result_buffer, expected, atol=0)
         breaking_indices = torch.nonzero(diff_mask, as_tuple=False)
 
-        if not torch.allclose(result_buffer, expected, atol=1):
+        if not torch.allclose(result_buffer, expected, atol=0):
             max_diff = (result_buffer - expected).abs().max().item()
             shmem.info(f"Max absolute difference: {max_diff}")
             for idx in breaking_indices:
@@ -191,6 +193,14 @@ def bench_load(
             shmem.info("Validation successful.")
         if not success and verbose:
             shmem.error("Validation failed.")
+
+    if validate:
+        # Only the source rank validates; share the result so every
+        # rank raises together instead of hanging at the next barrier.
+        success = shmem.broadcast(success, source_rank)
+        shmem.barrier()
+        if not success:
+            raise RuntimeError("Validation failed.")
 
     shmem.barrier()
     return bandwidth_gbps
