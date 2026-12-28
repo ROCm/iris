@@ -206,15 +206,18 @@ def run_experiment(shmem, args, buffer):
         shmem.info(f"Total bandwidth for rank {cur_rank} is {bandwidth_gbps:.4f} GiB/s")
 
     success = True
-    if args["validate"]:
+    if args["validate"] and cur_rank < args["active_ranks"]:
         if args["verbose"]:
             shmem.info("Validating output...")
 
-        expected = torch.arange(n_elements, dtype=dtype, device="cuda")
-        diff_mask = ~torch.isclose(target_buffer, expected, atol=1)
+        # Source buffers are filled with ones and the kernel sums one load
+        # per rank, so the expected value is the number of ranks loaded.
+        loaded_ranks = world_size if world_size in (1, 2, 4) else 8
+        expected = torch.full((n_elements,), float(loaded_ranks), dtype=dtype, device="cuda")
+        diff_mask = ~torch.isclose(target_buffer, expected, atol=0)
         breaking_indices = torch.nonzero(diff_mask, as_tuple=False)
 
-        if not torch.allclose(target_buffer, expected, atol=1):
+        if not torch.allclose(target_buffer, expected, atol=0):
             max_diff = (target_buffer - expected).abs().max().item()
             shmem.info(f"Max absolute difference: {max_diff}")
             for idx in breaking_indices:
@@ -229,6 +232,15 @@ def run_experiment(shmem, args, buffer):
             shmem.info("Validation successful.")
         if not success and args["verbose"]:
             shmem.error("Validation failed.")
+
+    if args["validate"]:
+        # Share every active rank's result so all ranks raise together
+        # instead of only logging the failure.
+        for rank in range(min(args["active_ranks"], world_size)):
+            success = shmem.broadcast(success, rank) and success
+        shmem.barrier()
+        if not success:
+            raise RuntimeError("Validation failed.")
 
     shmem.barrier()
     return bandwidth_gbps
@@ -342,7 +354,7 @@ def _worker(local_rank: int, world_size: int, init_url: str, args: dict):
 
     # Allocate one large buffer that can fit the maximum size
     max_elements = max_buffer_size // element_size_bytes
-    buffer = shmem.zeros(max_elements, device="cuda", dtype=dtype)
+    buffer = shmem.ones(max_elements, device="cuda", dtype=dtype)
 
     # Initialize bandwidth data structure: [rank][buffer_size_index]
     bandwidth_data = [[0.0 for _ in range(len(buffer_sizes))] for _ in range(num_ranks)]
