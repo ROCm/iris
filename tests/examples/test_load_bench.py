@@ -76,3 +76,51 @@ def test_load_bench(dtype, buffer_size, heap_size, block_size):
             import gc
 
             gc.collect()
+
+
+def test_load_bench_with_validation():
+    """Validation must pass when the ones fill is loaded correctly."""
+    dtype = torch.float16
+    heap_size = 1 << 30  # 1 GiB heap
+    buffer_size = 1 << 20  # 1 MiB buffer
+    block_size = 512
+
+    shmem = None
+    try:
+        shmem = iris.iris(heap_size)
+        num_ranks = shmem.get_num_ranks()
+        element_size_bytes = torch.tensor([], dtype=dtype).element_size()
+        source_buffer = shmem.ones(buffer_size // element_size_bytes, dtype=dtype)
+        result_buffer = shmem.zeros_like(source_buffer)
+
+        shmem.barrier()
+
+        # Load from the last rank into rank 0 and validate the result.
+        # bench_load raises if validation fails.
+        bandwidth_gbps = module.bench_load(
+            shmem,
+            0,
+            num_ranks - 1,
+            source_buffer,
+            result_buffer,
+            block_size,
+            dtype,
+            validate=True,
+            num_experiments=1,
+            num_warmup=1,
+        )
+
+        assert isinstance(bandwidth_gbps, float)
+        assert bandwidth_gbps >= 0.0
+        if shmem.get_rank() == 0:
+            assert torch.allclose(result_buffer, torch.ones_like(result_buffer), atol=0)
+    finally:
+        if shmem is not None:
+            try:
+                shmem.barrier()
+            except Exception:
+                pass
+            del shmem
+            import gc
+
+            gc.collect()
